@@ -322,3 +322,110 @@ test('бот подтверждает привязку и отправляет �
   assert.match(sent[1].text,/Попросите координатора/);
   assert.equal(sent[0].reply_markup.inline_keyboard[0][0].web_app.url,'https://crm.shinebonus.ru/mini');
 });
+
+test('новый шаблон сохраняет секунды, параллельность и прежнюю опубликованную неделю',async t=>{
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH});
+  const {botStore}=await import('./deliver.mjs');
+  const store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  store.transaction(s=>{
+    const week=s.weeks['2026-12-06'];
+    week.draft=[{id:'pulpit',time:'15:43',duration:10,name:'Вынос кафедры',people:['demo-1'],multiple:false,fixed:false}];
+    week.published=structuredClone(week.draft);
+    week.version=1;
+    week.responses={pulpit:{'demo-1':'confirmed'}};
+    s.repeating.pulpit=['demo-1'];
+  });
+  const old=(await api(first)).result.week;
+  const fresh=(await api(next+'/create',{})).result.week;
+  const find=id=>fresh.draft.find(row=>row.id===id);
+  assert.equal(find('pulpit').duration,0.5);
+  assert.deepEqual(find('pulpit').people,['demo-1']);
+  assert.equal(find('camera').duration,0);
+  assert.equal(find('camera').parallel,true);
+  assert.equal(find('sermon').time,'15:43:30');
+  assert.equal(find('tea').time,find('games').time);
+  assert.notEqual(find('doors').time,find('opening').time);
+  assert.equal(find('break').required,false);
+  assert.deepEqual((await api(first)).result.week,old);
+  await api(first+'/draft',{rows:old.draft.map(row=>({...row,note:'Рабочая запись'}))});
+  assert.deepEqual((await api(first)).result.week.published,old.published);
+});
+
+test('текст для группы читает только опубликованный план и утверждённые имена',async t=>{
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH,CHURCHCRM_PUBLIC_URL:'https://church.example.test'});
+  await api(first+'/share',null,null,400);
+  const {result: before}=await api('/api/bootstrap');
+  const person=before.people.find(p=>p.id==='demo-1');
+  await api('/api/people',{...person,groupName:'Имя Фамилия'},null,400);
+  await api(first+'/publish',{ack:true});
+  await api(first+'/share',null,'demo-1',403);
+  const {result: share}=await api(first+'/share');
+  assert.match(share.text,/Мирон(?! Лесовой)/);
+  assert.doesNotMatch(share.text,/Лесовой|Рабочая запись/);
+  assert.match(share.text,/https:\/\/church.example.test\/mini$/);
+  assert.match(share.text,/Открытые обязательные роли/);
+  const {result:{week}}=await api(first);
+  await api(first+'/draft',{rows:week.draft.map(row=>row.id==='sound'?{...row,time:'13:46',note:'Рабочая запись'}:row)});
+  assert.deepEqual((await api(first+'/share')).result,share);
+  assert.equal((await api(first,null,'demo-1')).result.week.published.find(row=>row.id==='sound').time,'13:45');
+  const journal=(await api('/api/bootstrap')).result.notifications;
+  await api(first+'/share');
+  assert.deepEqual((await api('/api/bootstrap')).result.notifications,journal);
+});
+
+test('факт не меняет опубликованное время, сдвиг сохраняет секунды и защищает этапы',async t=>{
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH});
+  await api(first+'/publish',{ack:true});
+  await api(first+'/actual',{role:'soundcheck',mark:'started',time:'14:00'},'demo-1',403);
+  await api(first+'/actual',{role:'soundcheck',mark:'ended',time:'15:15'},null,400);
+  await api(first+'/actual',{role:'soundcheck',mark:'started',time:'14:00'});
+  await api(first+'/actual',{role:'soundcheck',mark:'ended',time:'15:15'});
+  await api(first+'/actual',{role:'opening',mark:'started',time:'15:10'});
+  const before=(await api(first)).result.week;
+  const {secondsOf}=await import('./public/schedule.js');
+  const fact=before.actual.soundcheck;
+  assert.equal(secondsOf(fact.ended)-secondsOf(fact.plannedTime)-fact.plannedDuration*60,900);
+  await api(first+'/shift',{selected:['soundcheck','doors','opening','sermon'],minutes:15});
+  const after=(await api(first)).result.week;
+  assert.deepEqual(after.actual,before.actual);
+  assert.deepEqual(after.published,before.published);
+  for (const id of ['soundcheck','doors','opening']) {
+    assert.equal(after.draft.find(r=>r.id===id).time,before.draft.find(r=>r.id===id).time);
+  }
+  assert.equal(after.draft.find(r=>r.id==='sermon').time,'15:58:30');
+  await api(first+'/draft',{rows:after.draft.map(r=>r.id==='soundcheck'?{...r,time:'14:15'}:r)},null,400);
+  const series=(await api('/api/calendar?from=2026-12-01&to=2027-01-30',null,'demo-1')).result.events;
+  const alpha=series.filter(e=>e.title==='Альфа');
+  assert.ok(alpha.every(e=>e.category==='youth'));
+  assert.ok(alpha.some(e=>e.date==='2027-01-23'&&e.cancelled));
+  assert.ok(alpha.some(e=>e.date==='2027-01-30'&&!e.cancelled));
+  assert.equal(series.find(e=>e.id==='main').category,'church');
+});
+
+test('URL выдаётся для новых кнопок Telegram и новых приглашений из конфигурации',async t=>{
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH,TELEGRAM_BOT_USERNAME:'TestAssemblyBot'});
+  const invitation=(await api('/api/people/invitation',{id:'demo-1'})).result;
+  assert.equal(new URL(invitation.url).pathname,'/TestAssemblyBot');
+  const {botStore,deliver}=await import('./deliver.mjs');
+  const store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  store.transaction((_,bot)=>{bot.replies=[{id:'start-1',telegram:'123',text:'Откройте расписание',status:'Ожидает отправки'}];});
+  const prior=process.env.CHURCHCRM_PUBLIC_URL;
+  process.env.CHURCHCRM_PUBLIC_URL='https://pilot.example.test';
+  try {
+    await deliver(store,async(method,payload)=>{
+      assert.equal(method,'sendMessage');
+      assert.equal(payload.reply_markup.inline_keyboard[0][0].web_app.url,'https://pilot.example.test/mini');
+      return {status:200,data:{ok:true}};
+    },{targets:[]});
+    assert.deepEqual(store.read().bot.replies,[]);
+  } finally {
+    if (prior===undefined) delete process.env.CHURCHCRM_PUBLIC_URL;
+    else process.env.CHURCHCRM_PUBLIC_URL=prior;
+  }
+});

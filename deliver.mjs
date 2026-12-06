@@ -4,7 +4,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {telegramTransport} from './telegram-transport.mjs';
-import {sendTargets} from './telegram-config.mjs';
+import {sendTargets,telegramLinks} from './telegram-config.mjs';
 import {acceptUpdate} from './bot-state.mjs';
 
 export function botStore(path) {
@@ -32,13 +32,13 @@ export function botStore(path) {
 }
 
 const retrySeconds = data => Math.max(1, Number(data.parameters?.retry_after) || 60);
-const appButton={inline_keyboard:[[{text:'Открыть расписание',web_app:{url:'https://crm.shinebonus.ru/mini'}}]]};
+const appButton=()=>({inline_keyboard:[[{text:'Открыть расписание',web_app:{url:telegramLinks().app}}]]});
 const stamp = () => new Date().toISOString();
 const conflict = () => Object.assign(new Error('Конфликт Telegram: остановите другой poller или согласуйте переключение с webhook'), {conflict:true});
 
 export async function verifyBot(store, call) {
   const response=await call('getMe',{});
-  if (!response.data.ok || response.data.result?.username?.toLowerCase()!=='brkcrmbot') {
+  if (!response.data.ok || response.data.result?.username?.toLowerCase()!==telegramLinks().botName.toLowerCase()) {
     throw new Error('getMe не подтвердил @brkcrmbot');
   }
   store.transaction((_,bot)=>{bot.lastSuccess=stamp();bot.worker='Подключается';});
@@ -84,7 +84,7 @@ export async function deliver(store, call, {targets} = {}) {
   let status='Доставка не подтверждена', retryAfter, success=false;
   try {
     const text=item.reply?item.text:item.type+'\n'+item.date+' · '+item.role+(item.time?' · '+item.time:'');
-    const result = await call('sendMessage',{chat_id:item.telegram,text,reply_markup:appButton});
+    const result = await call('sendMessage',{chat_id:item.telegram,text,reply_markup:appButton()});
     if (result.status===200 && result.data.ok===true) {
       status='Принято Telegram';
       success=true;
