@@ -145,25 +145,28 @@ function readWeek(state, date, actor) {
     version:week.version,
     personalChanges:(week.personalChanges?.[actor.person?.id] || []).filter(entry=>entry.role!=='close'||eligible(actor.person,'close')),
     changes:week.changes.filter(change=>change.role!=='close'||eligible(actor.person,'close')),
-    published:week.published.filter(r=>r.id!=='close'||eligible(actor.person,'close')).map(r=>({
-      ...r, people:r.people.map(id=>({name:state.people.find(p=>p.id===id)?.name || 'Участник',own:id===actor.person?.id})),
-      candidates:r.people.includes(actor.person?.id)&&eligible(actor.person,r.id)
-        ?state.people.filter(p=>p.id!==actor.person.id&&!r.people.includes(p.id)&&eligible(p,r.id)).map(({id,name})=>({id,name}))
-        :[],
-      needsReplacement:r.people.some(id=>week.responses[r.id]?.[id]==='declined'),
-      ownResponse:week.responses[r.id]?.[actor.person?.id], offered:week.offers[r.id]?.includes(actor.person?.id),
-      completed:r.id==='close'?week.completed?.[actor.person?.id]?.at:null,
-      canOffer:eligible(actor.person,r.id)&&!(r.required===false&&!r.parallel), checks:r.id==='close'&&r.people.includes(actor.person?.id)?week.checks[actor.person.id] || {}:null
-    }))
+    published:week.published.map(({note,...r})=>{
+      const assigned=r.people.includes(actor.person?.id)&&eligible(actor.person,r.id);
+      const closing=assigned&&r.id==='close';
+      return {...r,people:r.people.map(id=>({name:state.people.find(p=>p.id===id)?.name || 'Участник',own:id===actor.person?.id})),
+        candidates:assigned?state.people.filter(p=>p.id!==actor.person.id&&!r.people.includes(p.id)&&eligible(p,r.id)).map(({id,name})=>({id,name})):[],
+        needsReplacement:r.people.some(id=>week.responses[r.id]?.[id]==='declined'),
+        ownResponse:assigned?week.responses[r.id]?.[actor.person?.id]:undefined,
+        offered:r.id!=='close'&&week.offers[r.id]?.includes(actor.person?.id),
+        canOffer:r.id!=='close'&&eligible(actor.person,r.id)&&!(r.required===false&&!r.parallel),
+        ...(closing?{completed:week.completed?.[actor.person.id]?.at||null,checks:week.checks[actor.person.id]||{},checklist}:{})
+      };
+    })
   }:null};
 }
 function api(state, actor, method, url, input) {
   const path = url.pathname;
   if (path === '/api/bootstrap' && method === 'GET') return {
     nextPublished: actor.person ? Object.keys(state.weeks).sort().find(date=>date>=url.searchParams.get('from') && state.weeks[date].version>0) : null,
-    botUrl:links.bot,demo,admin:!!actor.admin,person:actor.person?.name || null,checklist,roles:roles.map(({id,name,time})=>({id,name,time})),
+    botUrl:links.bot,demo,admin:!!actor.admin,person:actor.person?.name || null,
+    ...(actor.person?{profile:{linked:hasAccess(actor.person),phoneMask:actor.person.phone?'+• ••• ••• •• '+actor.person.phone.slice(-2):null}}:{}),roles:roles.map(({id,name,time})=>({id,name,time})),
     demoPeople:demo?state.people.filter(p=>p.active).map(({id,name})=>({id,name})):[],
-    ...(actor.admin?{inbox:inbox(state),people:state.people.map(p=>({...p,invitationExpires:state.invitations?.[p.id]?.expires||null,deliveryUnavailable:state.notifications.findLast(n=>n.personId===p.id&&n.telegram===p.telegram&&n.type!=='Координатору')?.status==='Личная доставка недоступна'})),telegramState:{
+    ...(actor.admin?{checklist,inbox:inbox(state),people:state.people.map(p=>({...p,invitationExpires:state.invitations?.[p.id]?.expires||null,deliveryUnavailable:state.notifications.findLast(n=>n.personId===p.id&&n.telegram===p.telegram&&n.type!=='Координатору')?.status==='Личная доставка недоступна'})),telegramState:{
       worker:state.bot?.worker==='Работает' && Date.now()-Date.parse(state.bot.lastSuccess)>120000?'Нет связи с процессом':state.bot?.worker||'Остановлен',
       mode:teamDelivery()?'Выпуск команде':targets.length?(process.env.TELEGRAM_PILOT_CHAT_ID?'Адресный пилот':'По списку получателей'):'Тестовый журнал',
       linked:state.people.filter(hasAccess).length,lastSuccess:state.bot?.lastSuccess||null
@@ -284,11 +287,23 @@ function api(state, actor, method, url, input) {
   if (action==='item') {
     const name=typeof input.name==='string'?input.name.trim().slice(0,100):'';
     const duration=input.duration;
+    const type=input.type??'normal';
+    requireValue(['normal','parallel','marker'].includes(type),'Выберите тип этапа');
     requireValue(name && typeof input.time==='string' && scheduleTime.test(input.time) && Number.isInteger(duration) &&
-      duration>0 && secondsOf(input.time)+duration<=86400,'Проверьте название, время и длительность');
+      (type==='marker'?duration===0:duration>=(type==='parallel'?0:1)) && secondsOf(input.time)+duration<=86400,'Проверьте название, время и длительность');
     requireValue(week.draft.length<100,'В плане уже 100 пунктов');
-    week.draft.push({id:'extra-'+randomUUID(),name,time:input.time,duration:duration/60,people:[],multiple:true,
-      fixed:false,required:input.required===true});
+    const index=input.position===undefined?week.draft.length:input.position-1;
+    requireValue(Number.isInteger(index)&&index>=0&&index<=week.draft.length,'Проверьте позицию этапа');
+    requireValue(!week.draft.slice(index).some(row=>week.actual?.[row.id]?.started),'Нельзя изменить позиции начатых этапов');
+    const id='extra-'+randomUUID();
+    const people=input.people??[];
+    const multiple=input.multiple!==false;
+    requireValue(Array.isArray(people)&&new Set(people).size===people.length&&(multiple||people.length<=1)
+      &&people.every(id=>eligible(state.people.find(p=>p.id===id),'extra-new')),'Проверьте состав назначения');
+    const note=String(input.note??'').trim().slice(0,200);
+    week.draft.splice(index,0,{id,name,time:input.time,duration:duration/60,people,multiple,
+      fixed:false,required:input.required===true,...(type==='normal'?{}:type==='parallel'?{parallel:true}:{marker:true}),...(note?{note}:{})});
+    if (input.repeat===true) week.touched[id]=people;
     return readWeek(state,date,actor);
   }
   if (action==='actual') {
@@ -321,11 +336,13 @@ function api(state, actor, method, url, input) {
     week.draft=input.rows.map((row,index)=>{
       const original=existing.get(row.id);
       const durationSeconds=Math.round(row.duration*60);
+      const type=row.type??(original?.marker?'marker':original?.parallel?'parallel':'normal');
+      requireValue(['normal','parallel','marker'].includes(type),'Выберите тип этапа');
       requireValue(original&&typeof row.time==='string'&&scheduleTime.test(row.time)
         &&typeof row.duration==='number'&&Math.abs(row.duration*60-durationSeconds)<1e-8
-        &&durationSeconds>=(original.parallel?0:1)&&secondsOf(row.time)+durationSeconds<=86400,'Проверьте время и длительность');
+        &&(type==='marker'?durationSeconds===0:durationSeconds>=(type==='parallel'?0:1))&&secondsOf(row.time)+durationSeconds<=86400,'Проверьте время и длительность');
       const started=week.actual?.[row.id]?.started;
-      requireValue(!started || (secondsOf(row.time)===secondsOf(original.time)&&row.duration===original.duration&&row.id===week.draft[index].id),'Порядок и план начатого этапа защищены');
+      requireValue(!started || (secondsOf(row.time)===secondsOf(original.time)&&row.duration===original.duration&&row.id===week.draft[index].id&&type===(original.marker?'marker':original.parallel?'parallel':'normal')),'Порядок и план начатого этапа защищены');
       requireValue(Array.isArray(row.people)&&new Set(row.people).size===row.people.length&&(original.multiple||row.people.length<=1),'Проверьте состав назначения');
       requireValue(row.people.every(id=>eligible(state.people.find(p=>p.id===id),row.id)),'У участника нет допуска к роли');
       if (row.stopRepeat === true) week.touched[row.id]=[];
@@ -336,7 +353,11 @@ function api(state, actor, method, url, input) {
       const note=String(row.note??original.note??'').trim().slice(0,200);
       const name=typeof row.name==='string'?row.name.trim().slice(0,100):original.name;
       requireValue(name,'Укажите название этапа');
-      const next={...original,name,time:secondsOf(row.time)===secondsOf(original.time)?original.time:row.time,duration:row.duration,people:row.people};
+      const next={...original,name,required:typeof row.required==='boolean'?row.required:original.required,time:secondsOf(row.time)===secondsOf(original.time)?original.time:row.time,duration:row.duration,people:row.people};
+      if (type==='parallel') next.parallel=true;
+      else if (original.parallel) delete next.parallel;
+      if (type==='marker') next.marker=true;
+      else if (original.marker) delete next.marker;
       if (note) next.note=note;
       else delete next.note;
       return next;
@@ -356,6 +377,14 @@ function api(state, actor, method, url, input) {
     });
     if (waiting && input.ack!==true) fail(409,'Есть роли без подтверждения. Подтвердите публикацию.');
     const changes=[];
+    const priorCloser=week.published.find(row=>row.id==='close')?.people[0];
+    const nextCloser=week.draft.find(row=>row.id==='close')?.people[0];
+    if (priorCloser!==nextCloser) {
+      for (const id of [priorCloser,nextCloser].filter(Boolean)) {
+        delete week.checks[id];
+        if (week.completed) delete week.completed[id];
+      }
+    }
     for (const role of week.draft) {
       const old=week.published.find(r=>r.id===role.id);
       const oldIds=old?.people||[];
@@ -364,9 +393,8 @@ function api(state, actor, method, url, input) {
       for (const id of role.people) {
         const added=!oldIds.includes(id);
         const changed=added||timing;
-        responses[id]=changed?'pending':week.responses[role.id]?.[id]||'pending';
+        responses[id]=(role.id==='close'?!oldIds.includes(id):changed)?'pending':week.responses[role.id]?.[id]||'pending';
         if (changed && input.team!==true) notify(state,id,added?'Назначение':'Изменилось время',date,role.name,role.time);
-        if (role.id==='close' && changed) {delete week.checks[id]; if (week.completed) delete week.completed[id];}
       }
       week.personalChanges ||= {};
       for (const id of role.people) {
@@ -377,7 +405,6 @@ function api(state, actor, method, url, input) {
         personal.push({role:role.id,name:role.name,
           text:role.people.length?'Назначение передано: '+role.people.map(pid=>state.people.find(p=>p.id===pid)?.name||'Участник').join(', '):'Назначение отменено'});
         if (input.team!==true) notify(state,id,role.people.length?'Вас заменили':'Назначение отменено',date,role.name);
-        if (role.id==='close') {delete week.checks[id]; if (week.completed) delete week.completed[id];}
       }
       if (!old||timing||old.note!==role.note||JSON.stringify(oldIds)!==JSON.stringify(role.people)) changes.push({role:role.id,text:role.name+' · '+role.time});
       week.responses[role.id]=responses;
@@ -417,7 +444,7 @@ function api(state, actor, method, url, input) {
     if (week.responses[role.id][person.id]!==input.response && input.response==='declined') notify(state,person.id,'Координатору',date,role.name+' · нужна замена');
     week.responses[role.id][person.id]=input.response;
   } else if (action==='complete') {
-    requireValue(role.id==='close'&&week.responses.close[person.id]==='confirmed'&&checklist.every((_,i)=>week.checks[person.id]?.[i]),'Сначала отметьте все обязательные пункты');
+    requireValue(role.id==='close'&&checklist.every((_,i)=>week.checks[person.id]?.[i]),'Сначала отметьте все обязательные пункты');
     week.completed ||= {};
     if (!week.completed[person.id]) {
       const completed={at:new Date().toISOString(),personId:person.id};
@@ -426,7 +453,7 @@ function api(state, actor, method, url, input) {
     }
     return {ok:true,completed:week.completed[person.id]};
   } else if (action==='check') {
-    requireValue(role.id==='close'&&week.responses.close[person.id]==='confirmed'&&Number.isInteger(input.index)&&input.index>=0&&input.index<checklist.length,'Чек-лист недоступен');
+    requireValue(role.id==='close'&&Number.isInteger(input.index)&&input.index>=0&&input.index<checklist.length,'Чек-лист недоступен');
     requireValue(!week.completed?.[person.id],'Обход уже завершён');
     week.checks[person.id] ||= {};
     if (input.done===true) week.checks[person.id][input.index] ||= new Date().toISOString();

@@ -62,7 +62,7 @@ test('черновик, публикация, отклик, ответ, заме
   await api(first+'/publish',{ack:true});
   await api(first+'/offer',{role:'close',active:true},participant,403);
   const publicWeek=await api(first,null,participant);
-  assert.equal(publicWeek.result.week.published.some(r=>r.id==='close'),false);
+  assert.equal(publicWeek.result.week.published.find(r=>r.id==='close').checks,undefined);
   await api(first+'/offer',{role:'clean',active:true},participant);
   const afterOffer=(await api(first)).result.week;
   assert.deepEqual(afterOffer.offers.clean,[participant]);
@@ -76,7 +76,6 @@ test('черновик, публикация, отклик, ответ, заме
   await api(first+'/publish',{ack:true});
   await api(first+'/respond',{role:'clean',response:'confirmed'},'demo-2',403);
   await api(first+'/respond',{role:'clean',response:'confirmed'},participant);
-  await api(first+'/check',{role:'close',index:0,done:true},closer,400);
   await api(first+'/respond',{role:'close',response:'confirmed'},closer);
   for(let index=0;index<4;index++) await api(first+'/check',{role:'close',index,done:true},closer);
   assert.equal(Object.keys((await api(first,null,closer)).result.week.published.find(r=>r.id==='close').checks).length,4);
@@ -301,25 +300,58 @@ test('колокольчик, прочтение без изменения до�
   await api('/api/bootstrap',null,null,401,{cookie:logout.cookie});
 });
 
-test('сервер завершает обход один раз только для текущего дежурного',async t=>{
+test('общий план для всех и личный обход с сохранением прогресса и заменой',async t=>{
   const DB_PATH=await temp(t);
   const {api}=await server(t,{DEMO:'1',DB_PATH});
-  const week=(await api(first)).result.week;
-  const rows=week.draft.map(r=>r.id==='close'?{...r,people:['demo-5']}:r);
+  const A='demo-5',B='demo-2',C='demo-6';
+  const {botStore}=await import('./deliver.mjs');
+  const store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  store.transaction(s=>{
+    const replacement=s.people.find(p=>p.id===B);
+    replacement.closing=true;
+    replacement.roles.push('close');
+  });
+  const published=async person=>(await api(first,null,person)).result.week.published;
+  const close=async person=>(await published(person)).find(row=>row.id==='close');
+  const mark=(person,index,status=200)=>api(first+'/check',{role:'close',index,done:true},person,status);
+  const complete=(person,status=200)=>api(first+'/complete',{role:'close'},person,status);
+  const rows=(await api(first)).result.week.draft.map(r=>({...r,people:r.id==='close'?[A]:r.id==='sound'?[B]:[],note:'Служебное примечание'}));
   await api(first+'/draft',{rows});
+  assert.deepEqual(await published(A),[]);
   await api(first+'/publish',{ack:true});
-  await api(first+'/respond',{role:'close',response:'confirmed'},'demo-5');
-  const complete=person=>api(first+'/complete',{role:'close'},person);
-  await api(first+'/complete',{role:'close'},'demo-5',400);
-  await api(first+'/complete',{role:'close'},'demo-1',403);
-  for (let index=0;index<5;index++) await api(first+'/check',{role:'close',index,done:true},'demo-5');
-  const done=await complete('demo-5');
-  assert.equal(done.result.completed.personId,'demo-5');
-  assert.deepEqual((await complete('demo-5')).result,done.result);
-  await api(first+'/draft',{rows:rows.map(r=>r.id==='close'?{...r,people:[]}:r)});
+  for (const person of [A,B,C]) {
+    const plan=await published(person);
+    assert.ok(plan.some(row=>row.id==='close'));
+    assert.ok(plan.every(row=>!Object.hasOwn(row,'note')));
+  }
+  assert.equal((await close(A)).checklist.length,5);
+  for (const person of [B,C]) {
+    assert.equal((await close(person)).checks,undefined);
+    assert.equal((await close(person)).checklist,undefined);
+    await mark(person,0,403);
+    await complete(person,403);
+  }
+  for(let i=0;i<3;i++) await mark(A,i);
+  await complete(A,400);
+  const cosmetic=rows.map(r=>r.id==='close'?{...r,note:'Обновление заметки'}:r);
+  await api(first+'/draft',{rows:cosmetic});
   await api(first+'/publish',{ack:true});
-  await api(first+'/complete',{role:'close'},'demo-5',403);
-  assert.match((await api(first,null,'demo-5')).result.week.personalChanges[0].text,/отменено/);
+  assert.equal(Object.keys((await close(A)).checks).length,3);
+  for(let i=3;i<5;i++) await mark(A,i);
+  const [done,repeat]=await Promise.all([complete(A),complete(A)]);
+  assert.equal(done.result.completed.personId,A);
+  assert.deepEqual(repeat.result,done.result);
+  assert.equal(store.read().history.filter(row=>row.type==='Обход завершён').length,1);
+  await api(first+'/draft',{rows:cosmetic.map(r=>r.id==='close'?{...r,people:[B]}:r)});
+  assert.equal(Object.keys((await close(A)).checks).length,5);
+  await api(first+'/publish',{ack:true});
+  assert.equal((await close(A)).checks,undefined);
+  await mark(A,1,403);
+  await complete(A,403);
+  assert.deepEqual((await close(B)).checks,{});
+  assert.equal((await close(B)).completed,null);
+  assert.equal(store.read().history.filter(row=>row.type==='Обход завершён').length,1);
 });
 
 test('бот подтверждает привязку и отправляет кнопку открытия один раз на update_id',async t=>{

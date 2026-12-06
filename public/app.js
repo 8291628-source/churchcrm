@@ -1,4 +1,4 @@
-import {secondsOf,shiftPlan,roleStatus} from '/schedule.js';
+import {secondsOf,formatClock,shiftPlan,roleStatus} from '/schedule.js';
 const mini=location.pathname==='/mini'||location.pathname==='/mini/';
 document.body.classList.toggle('mini',mini);
 if (mini) document.querySelector('.brand').href='/mini';
@@ -100,11 +100,11 @@ function archiveAction(button) {
       return request('/api/archive/document',{date:entry.date,filename:pdf.name,data,confirm:form.has('confirm')});
     },'Сохранить PDF');
 }
-function addItem() {
-  modal('Добавить пункт',field('Название','name','','text','required maxlength="100"')+
-    field('Время','time','15:00','time','required step="1"')+field('Длительность, секунд','duration',60,'number','min="1" required')+
-    check('Нужен ответственный','required',false),
-    form=>request(apiWeek('item'),{name:form.get('name'),time:form.get('time'),duration:Number(form.get('duration')),required:form.has('required')}));
+function addItem(after) {
+  const index=after?week.draft.findIndex(row=>row.id===after):-1;
+  const previous=week.draft[index];
+  const next=previous?Math.min(86399,secondsOf(previous.time)+Math.round(previous.duration*60)):15*3600;
+  editRole(null,{time:formatClock(next,true),position:previous?index+2:week.draft.length+1});
 }
 function getPerson(id){return people.find(p=>p.id===id);}
 function allowed(p,id){return p.active&&(id.startsWith('extra-')||p.roles.includes(id))&&(id!=='close'||p.closing);}
@@ -165,11 +165,12 @@ function renderAdminWeek() {
       return `<li><button type="button" class="day-stage" data-role="${esc(r.id)}" aria-pressed="${editorViewport.matches&&r.id===selectedStage}">
         <time datetime="${esc(r.time)}">${esc(r.time)}</time><span class="day-stage-body"><strong>${esc(r.name)}</strong>
         <span class="day-person ${names.length?'':'day-open'}">${esc(names.join(', ')||'Нет ответственного')}</span>
-        ${r.parallel?`<small class="tag">Параллельно</small>`:''}
-        ${actual?.started?`<small>Факт ${esc(actual.started)}${actual.ended?'–'+esc(actual.ended):''}</small>`:''}</span>
+        ${r.parallel||r.marker?`<small class="tag">${r.marker?'Маркер':'Параллельно'}</small>`:''}
+        <small>${durationText(r)}</small>
+        ${actual?.started?`<small>Факт ${esc(actual.started)}${actual.ended?'–'+esc(actual.ended):''}${deviation(actual)?' · '+deltaText(deviation(actual)):''}</small>`:''}</span>
       </button></li>`;
     }).join('')}</ol>`:'<p>Добавьте первый этап.</p>'}</section>
-    ${stages.length?`<section class="card stage-editor" id="stage-editor" aria-label="Редактор этапа"></section>`:''}</div>`;
+    <section class="card stage-editor" id="stage-editor" aria-label="Редактор этапа">${stages.length?'':'<p>Нажмите «Добавить этап», чтобы заполнить расписание.</p>'}</section></div>`;
   main.innerHTML+=`<section class="card stack readiness"><h2>Готовность к воскресенью</h2><small>Ориентир для сборки · суббота, 20:00–20:30 · Иркутск</small>
   <div class="stat-row">${['confirmed','pending','empty','declined'].map(key=>`<div class="card stat"><small>${readiness[key][0]}</small><strong>${groups[key].length}</strong></div>`).join('')}</div>
   ${issues.length?`<details ${issues.length<=5?'open':''}><summary>На что обратить внимание · ${issues.length}</summary>${issues.map(row=>`<div class="item"><span>${esc(row.name)}</span>${pill(...readiness[readinessOf(row)])}</div>`).join('')}</details>`:'<p>Все обязательные роли подтверждены.</p>'}
@@ -179,13 +180,14 @@ function renderAdminWeek() {
   ${closing?`<section class="card closing stack"><div><h2>Закрытие церкви</h2><small>${displayTime(closing.time)} · после уборки</small></div>
   <div>${closer?esc(getPerson(closer)?.name)+' '+badge(responseAt(closing,closer)||'pending'):badge()}</div>
   <div class="actions">${closer&&getPerson(closer)?.closing?pill('Допуск к закрытию','ok'):pill('Дежурный с допуском не выбран','warn')}
-    ${week.completed?.[closer] && responseAt(closing,closer)==='confirmed'?pill('Обход завершён','ok'):pill('Обход не завершён')}</div>
+    ${week.completed?.[closer]?pill('Обход завершён','ok'):pill('Обход не завершён')}</div>
   <div><h3>Чек-лист дежурного</h3>${model.checklist.map((text,i)=>`<div>${checks[i]?'✓':'□'} ${text}</div>`).join('')}</div>
   <button class="primary" data-role="close">Назначить ответственного</button></section>
   `:''}`;
   if (selectedStage&&editorViewport.matches) editRole(selectedStage);
 }
 function modal(title,content,onSubmit,label='Сохранить',sheet=false) {
+  dialog.classList.remove('shift-editor');
   dialog.classList.toggle('stage-sheet',sheet);
   dialog.innerHTML=`<form><h2>${esc(title)}</h2>${content}<div class="actions"><button type="button" data-close>Отмена</button><button class="primary">${label}</button></div></form>`;
   dialog.querySelector('[data-close]').onclick=()=>dialog.close();
@@ -209,52 +211,89 @@ function bindEditor(container,onSubmit) {
 }
 const field=(label,name,value='',type='text',extra='')=>`<label class="field">${label}<input type="${type}" name="${name}" value="${esc(value)}" ${extra}></label>`;
 const check=(label,name,checked,value='1')=>`<label><input type="checkbox" name="${name}" value="${esc(value)}" ${checked?'checked':''}> ${esc(label)}</label>`;
-function editRole(id) {
-  const role=week.draft.find(r=>r.id===id);
+function editRole(id,newStage) {
+  const adding=Boolean(newStage);
+  const position=week.draft.findIndex(r=>r.id===id);
+  const role=adding?{name:'',time:newStage.time,duration:1,people:[],multiple:true,required:false}:week.draft[position];
   if (!role) return;
-  selectedStage=id;
+  if (!adding) selectedStage=id;
   const actual=week.actual?.[id];
   const locked=actual?.started?' readonly':'';
-  const datePath=apiWeek('draft');
+  const datePath=apiWeek(adding?'item':'draft');
   const inline=editorViewport.matches&&main.querySelector('#stage-editor');
   main.querySelectorAll('.day-stage').forEach(button=>button.setAttribute('aria-pressed',String(Boolean(inline)&&button.dataset.role===id)));
-  const position=week.draft.indexOf(role);
-  const candidates=people.filter(p=>allowed(p,id));
+  const candidates=people.filter(p=>allowed(p,id||'extra-new'));
   const options=candidates.map(p=>`<option value="${esc(p.id)}" ${role.people.includes(p.id)?'selected':''}>${esc(p.name)}${week.offers[id]?.includes(p.id)?' · откликнулся':''}</option>`).join('');
   const published=week.published.find(r=>r.id===id);
   const delivery=published?candidates.filter(p=>week.responses[id]?.[p.id]==='pending'||((!published.people.length||published.people.some(pid=>week.responses[id]?.[pid]==='declined'))&&!published.people.includes(p.id))).map(p=>{
     const action=week.responses[id]?.[p.id]==='pending'?'remind':'invite';
-    return `<div class="item"><span>${esc(p.name)}${p.telegram?'':' · личная доставка недоступна'}</span><button type="button" data-delivery="${action}" data-id="${p.id}">${action==='remind'?'Напомнить':'Пригласить'}</button></div>`;
+    return `<div class="item"><span>${esc(p.name)}${p.telegram?'':' · личная доставка недоступна'}</span><button type="button" data-delivery="${action}" data-id="${esc(p.id)}">${action==='remind'?'Напомнить':'Пригласить'}</button></div>`;
   }).join(''):'';
-  const title='Редактор этапа';
+  const title=adding?'Новый этап':'Редактор этапа';
+  const duration=Math.round(role.duration*60);
+  const type=role.marker?'marker':role.parallel?'parallel':'normal';
+  const typeField=select('Тип этапа','type',[['normal','Обычный'],['parallel','Параллельный'],['marker','Маркер']],type);
+  const repeat=Object.hasOwn(week.touched,id)?(week.touched[id].length?'weekly':'stop'):'once';
   const content=field('Этап','name',role.name,'text','required maxlength="100"')+
-    field('Время','time',role.time,'time','step="1" required'+locked)+
-    field('Длительность, секунд','duration',Math.round(role.duration*60),'number',`min="${role.parallel?0:1}" max="86400" required${locked}`)+
-    field('Заметка','note',role.note,'text','maxlength="200"')+
-    field('Позиция в расписании','position',position+1,'number',`min="1" max="${week.draft.length}" required${locked}`)+
+    `<div class="stage-timing">${field('Начало','time',role.time,'time','step="1" required'+locked)}
+      ${field('Минуты','durationMinutes',Math.floor(duration/60),'number','min="0" max="1440" required'+locked)}
+      ${field('Секунды','durationSeconds',duration%60,'number','min="0" max="59" required'+locked)}</div>`+
+    check('Нужен ответственный','required',role.required!==false)+
     `<label class="field">Ответственные<select name="people" ${role.multiple?'multiple size="4"':''}>${role.multiple?'':'<option value="">Не назначен</option>'}${options}</select></label>`+
-    select('Повтор', 'repeat', [['once','Только на эту дату'],['weekly','Каждую неделю'],['stop','Снять постоянное назначение']], Object.hasOwn(week.touched,id)?(week.touched[id].length?'weekly':'stop'):'once')+(repeating[id]?.length?'<small>Постоянное назначение применяется к новым неделям из шаблона.</small>':'')+(delivery?`<fieldset><legend>Личные уведомления</legend>${delivery}</fieldset>`:'')+
+    field('Заметка','note',role.note,'text','maxlength="200"')+
+    `<details class="stage-options"><summary>Дополнительные настройки</summary>
+      ${field('Позиция в расписании','position',adding?newStage.position:position+1,'number',`min="1" max="${week.draft.length+Number(adding)}" required${locked}`)}
+      ${select('Повтор','repeat',[['once','Только на эту дату'],['weekly','Каждую неделю'],['stop','Снять постоянное назначение']],repeat)}
+      ${locked?`<p>Тип начатого этапа защищён</p><input type="hidden" name="type" value="${type}">`:typeField}</details>`+
+    (delivery?`<fieldset><legend>Личные уведомления</legend>${delivery}</fieldset>`:'')+
     `<div class="actions">
+      ${!adding?`<button type="button" data-stage-add>Добавить после выбранного</button>`:''}
       ${published&&role.duration>0?`<button type="button" data-stage-actual>${actual?.ended?'Изменить факт':actual?.started?'Закончили':'Начали'}</button>`:''}
       ${deviation(actual)>0?'<button type="button" data-stage-shift>Предпросмотр сдвига</button>':''}
-      ${!actual?.started?'<button type="button" data-stage-remove>Удалить этап</button>':''}
+      ${!adding&&!actual?.started?'<button type="button" data-stage-remove>Удалить этап</button>':''}
     </div>`;
   const save=async form=>{
-    const rows=structuredClone(week.draft);
-    rows.splice(position,1);
-    rows.splice(Number(form.get('position'))-1,0,{...role,name:form.get('name'),time:form.get('time'),duration:Number(form.get('duration'))/60,note:form.get('note'),people:form.getAll('people').filter(Boolean),repeat:form.get('repeat')==='weekly',stopRepeat:form.get('repeat')==='stop'});
-    await request(datePath,{rows});
+    const type=form.get('type');
+    const duration=type==='marker'?0:Number(form.get('durationMinutes'))*60+Number(form.get('durationSeconds'));
+    const positionInPlan=Number(form.get('position'));
+    const values={name:form.get('name'),time:form.get('time'),type,required:form.has('required'),duration,
+      note:form.get('note'),people:form.getAll('people').filter(Boolean),repeat:form.get('repeat')==='weekly',stopRepeat:form.get('repeat')==='stop'};
+    if (adding) {
+      const existing=new Set(week.draft.map(row=>row.id));
+      const result=await request(datePath,{...values,position:positionInPlan});
+      selectedStage=result.week.draft.find(row=>!existing.has(row.id))?.id;
+    } else {
+      const rows=structuredClone(week.draft);
+      rows.splice(position,1);
+      rows.splice(positionInPlan-1,0,{...role,...values,duration:duration/60});
+      await request(datePath,{rows});
+    }
     message('Черновик сохранён');
   };
   if (inline) {
-    inline.innerHTML=`<form><h2>${title}</h2>${content}<button class="primary">Сохранить черновик</button></form>`;
+    inline.innerHTML=`<form><h2>${title}</h2>${content}<div class="actions">${adding?'<button type="button" data-stage-cancel>Отмена</button>':''}<button class="primary">Сохранить черновик</button></div></form>`;
     bindEditor(inline,save);
-    inline.querySelector('form').oninput=event=>{event.currentTarget.dataset.dirty='true';};
   } else modal(title,content,save,'Сохранить черновик',true);
   const container=inline||dialog;
+  const editorForm=container.querySelector('form');
+  editorForm.oninput=()=>{
+    editorForm.dataset.dirty='true';
+    for (const name of ['durationMinutes','durationSeconds']) {
+      const field=editorForm.elements.namedItem(name);
+      field.readOnly=Boolean(locked)||editorForm.elements.namedItem('type').value==='marker';
+    }
+  };
+  if (editorForm.elements.namedItem('type').value==='marker') {
+    editorForm.oninput();
+    delete editorForm.dataset.dirty;
+  }
+  const stageAdd=container.querySelector('[data-stage-add]');
+  const stageCancel=container.querySelector('[data-stage-cancel]');
   const stageActual=container.querySelector('[data-stage-actual]');
   const stageShift=container.querySelector('[data-stage-shift]');
   const stageRemove=container.querySelector('[data-stage-remove]');
+  if (stageAdd) stageAdd.onclick=()=>editorForm.dataset.dirty?message('Сохраните изменения этапа перед добавлением'):addItem(id);
+  if (stageCancel) stageCancel.onclick=()=>selectedStage?editRole(selectedStage):refresh();
   if (stageActual) stageActual.onclick=()=>actualDialog(id,actual?.started?'ended':'started');
   if (stageShift) stageShift.onclick=()=>shiftDialog(id);
   if (stageRemove) stageRemove.onclick=()=>modal('Удалить этап?',
@@ -266,6 +305,7 @@ function editRole(id) {
     message('Добавлено в журнал доставки');
   }));
 }
+
 function actualDialog(id,mark) {
   const row=week.published.find(item=>item.id===id);
   const actual=week.actual?.[id];
@@ -283,18 +323,27 @@ function shiftDialog(after) {
   const plan=form=>({
     selected:form.getAll('role'),minutes:Number(form.get('minutes'))
   });
-  modal('Сдвиг времени',field('На сколько минут','minutes',minutes,'number','min="-120" max="120" required')+
-    `<fieldset><legend>Незапущенные пункты для переноса</legend>${eligible.map(r=>check(r.time+' · '+r.name,'role',!!source,r.id)).join('')||'<small>Подходящих пунктов нет.</small>'}</fieldset>
-    <div id="shift-preview" aria-live="polite"></div><small>Фиксированные, начатые и завершённые пункты сохранят своё время. Команда увидит изменения после публикации.</small>`,
+  modal('Сдвиг времени',
+    `<div class="shift-grid"><fieldset><legend>Незапущенные этапы</legend>${eligible.map(r=>check(r.time+' · '+r.name,'role',!!source,r.id)).join('')||'<small>Подходящих этапов нет.</small>'}</fieldset>
+      <section>${field('Сдвиг, минут','minutes',minutes,'number','min="-120" max="120" required')}
+      <h3>Сейчас → После</h3><div id="shift-preview" aria-live="polite"></div></section></div>
+      <small>Фиксированные, начатые и завершённые этапы сохранят время. Изменения попадут в черновик.</small>`,
     form=>request(apiWeek('shift'),plan(form)),'Применить к черновику');
+  dialog.classList.add('shift-editor');
   const form=dialog.querySelector('form');
   const preview=()=>{
     const {selected,minutes}=plan(new FormData(form));
     const display=dialog.querySelector('#shift-preview');
     try {
       const proposed=shiftPlan(week.draft,actual,selected,minutes);
-      display.innerHTML=proposed.filter((row,i)=>row.time!==week.draft[i].time).map(row=>
-        `<div>${esc(row.name)} · ${esc(week.draft.find(old=>old.id===row.id).time)} → ${esc(row.time)}</div>`).join('')||'<small>Выбранные пункты сохранят своё время.</small>';
+      const changed=proposed.filter((row,i)=>row.time!==week.draft[i].time);
+      const overlaps=(a,b)=>a.id!==b.id&&!a.parallel&&!b.parallel&&!a.marker&&!b.marker&&a.duration>0&&b.duration>0
+        &&secondsOf(a.time)<secondsOf(b.time)+Math.round(b.duration*60)
+        &&secondsOf(b.time)<secondsOf(a.time)+Math.round(a.duration*60);
+      const conflicts=changed.filter(row=>proposed.some(other=>overlaps(row,other)));
+      display.innerHTML=(changed.map(row=>
+        `<div>${esc(row.name)} · ${esc(week.draft.find(old=>old.id===row.id).time)} → ${esc(row.time)}</div>`).join('')||'<small>Выбранные этапы сохранят время.</small>')+
+        (conflicts.length?`<p class="archive-warning">Пересечение этапов: ${conflicts.map(row=>esc(row.name)).join(', ')}.</p>`:'');
     } catch (error) {display.textContent=error.message;}
   };
   form.oninput=preview;
@@ -311,32 +360,65 @@ async function shareDialog() {
       message('Расписание скопировано');
     },'Скопировать текст');
 }
+const miniButton=(r,operation,label,extra='')=>`<button data-mini="${operation}" data-id="${r.id}" ${extra}>${label}</button>`;
+let closeDetail=mini&&new URLSearchParams(location.search).get('task')==='close';
+if (closeDetail) section='mine';
+
+function openCloseDetail(open) {
+  closeDetail=open;
+  const url=new URL(location.href);
+  if (open) {
+    url.searchParams.set('task','close');
+    url.searchParams.set('week',date);
+  } else url.searchParams.delete('task');
+  history.replaceState(null,'',url);
+}
+function renderCloseTask(role) {
+  const back='<button data-close-task="back">К моим задачам</button>';
+  main.innerHTML=header('Обход и закрытие',format(date)+' · Иркутск',back)+
+    (role?.checks? `<section class="card stack close-task">
+      <div class="bar"><strong>Чек-лист закрытия</strong><span class="tag">${role.checklist.filter((_,i)=>role.checks[i]).length} из ${role.checklist.length}</span></div>
+      <fieldset><legend>Обязательные пункты</legend>${role.checklist.map((text,i)=>`<label><input type="checkbox" data-check="${i}" data-id="${role.id}" ${role.checks[i]?'checked':''} ${role.completed?'disabled':''}> ${esc(text)}</label>`).join('')}</fieldset>
+      ${role.completed?`<p>${pill('Обход завершён','ok')} <small>${esc(localTime(role.completed))}</small></p>`:
+        miniButton(role,'complete','Завершить обход',role.checklist.every((_,i)=>role.checks[i])?'class="primary"':'disabled')}</section>`:
+      '<section class="card"><p>Задача недоступна на эту неделю.</p></section>');
+}
 function renderMiniWeek() {
   const own=section==='mine';
-  const roles=week?.published||[];
+  const roles=[...(week?.published||[])].sort((a,b)=>secondsOf(a.time)-secondsOf(b.time));
   const items=roles.filter(r=>!own||r.people.some(p=>p.own));
-  main.innerHTML=header(own?'Мои роли':'Неделя',own?'Ваши назначения и ответы':'Опубликованное расписание команды')+weekBar(week?.version?pill('Версия '+week.version):'');
-  const personal=own?(week?.personalChanges || []):[];
-  if (!items.length&&!personal.length) {
-    main.innerHTML+=`<div class="card stack">${own?'На эту неделю у вас нет назначений.':'Координатор ещё не опубликовал расписание.'}
-      <div><button data-section="calendar">Открыть календарь</button></div></div>`;
+  if (own&&closeDetail) return renderCloseTask(items.find(r=>r.id==='close'));
+  main.innerHTML=header(own?'Мои задачи':'Лента дня',own?'Ваши опубликованные назначения':'Опубликованное расписание команды')+weekBar(week?.version?pill('Версия '+week.version):'');
+  if (!items.length) {
+    main.innerHTML+=`<section class="card"><p>${own?'На эту неделю у вас нет назначений.':'Координатор ещё не опубликовал расписание.'}</p></section>`;
     return;
   }
-  if (personal.length) main.innerHTML+=`<section class="card stack personal-changes">${personal.map(e=>`<div><strong>${esc(e.name)}</strong> · ${esc(e.text)}</div>`).join('')}</section>`;
-  const button=(r,operation,label,extra='')=>`<button data-mini="${operation}" data-id="${r.id}" ${extra}>${label}</button>`;
-  main.innerHTML+=`<div class="stack">${!own&&week.version>1&&week.changes.length?`<section class="card"><h2>Последние изменения</h2>${week.changes.map(c=>`<div>${esc(c.text)}</div>`).join('')}</section>`:''}
-    ${items.map(r=>{
-      const self=r.people.some(p=>p.own);
-      const open=!r.people.length||r.needsReplacement;
-      return `<article class="card stack"><div class="bar" style="margin:0"><h2>${esc(r.name)}</h2><small>${format(date)} · ${displayTime(r.time)} · ${durationText(r)}${r.parallel?' · параллельно':''}</small></div>
-        <div>${r.people.map(p=>esc(p.name)).join(', ')||(r.required===false&&!r.parallel?'':'Открытая роль')} ${self?badge(r.ownResponse):r.needsReplacement?badge('declined'):''}</div>
-        ${r.note?`<small>${esc(r.note)}</small>`:''}<div class="actions">${self?(r.ownResponse==='pending'?button(r,'confirmed','Буду','class="primary"')+button(r,'declined','Не смогу'):r.ownResponse==='declined'?'<small>Отказ передан координатору</small>':button(r,'declined','Не смогу')+button(r,'late','Задерживаюсь'))+(own&&r.candidates.length?button(r,'suggest','Предложить замену'):''):
-          r.canOffer&&(open||r.offered)?button(r,'offer',r.offered?'Отозвать отклик':'Могу помочь',`data-active="${!r.offered}"`):''}</div>
-        ${r.offered&&!self?'<small>Отклик отправлен</small>':''}
-        ${own&&r.checks&&r.ownResponse==='confirmed'?`<fieldset><legend>Чек-лист закрытия</legend>${model.checklist.map((text,i)=>`<label><input type="checkbox" data-check="${i}" data-id="${r.id}" ${r.checks[i]?'checked':''} ${r.completed?'disabled':''}> ${text}</label>`).join('')}</fieldset>${r.completed?pill('Обход завершён','ok'):button(r,'complete','Завершить обход',model.checklist.every((_,i)=>r.checks[i])?'class="primary"':'disabled')}`:''}
-        </article>`;
-    }).join('')}</div>`;
+  main.innerHTML+=`<ol class="mini-timeline">${items.map(r=>{
+    const self=r.people.some(p=>p.own);
+    const open=!r.people.length||r.needsReplacement;
+    const names=r.people.map(p=>esc(p.name)).join(', ');
+    return `<li class="card stack mini-stage"><div class="mini-stage-heading">
+      <time datetime="${esc(r.time)}">${esc(r.time)}</time><div><h2>${esc(r.name)}</h2>
+      <small>${durationText(r)}${r.parallel?' · параллельно':r.marker?' · маркер':''}</small></div></div>
+      ${names?`<div>${names}</div>`:r.required!==false?'<small>Нет ответственного</small>':''}
+      ${own&&self?`<div>${badge(r.ownResponse)}</div><div class="actions">
+        ${r.ownResponse==='pending'?miniButton(r,'confirmed','Буду','class="primary"')+miniButton(r,'declined','Не смогу'):
+          r.ownResponse==='declined'?'<small>Отказ передан координатору</small>':miniButton(r,'declined','Не смогу')+miniButton(r,'late','Задерживаюсь')}
+        ${r.candidates.length?miniButton(r,'suggest','Предложить замену'):''}
+        ${r.checks?'<button data-close-task="open">Чек-лист закрытия</button>':''}</div>`:
+        !own&&r.canOffer&&(open||r.offered)?miniButton(r,'offer',r.offered?'Отозвать отклик':'Могу помочь',`data-active="${!r.offered}"`):''}
+      </li>`;
+  }).join('')}</ol>`;
 }
+function renderMiniProfile() {
+  const profile=model.profile;
+  main.innerHTML=header('Профиль','Данные для входа в расписание')+
+    `<section class="card stack"><h2>${esc(model.person)}</h2>
+      <div>Telegram · ${profile?.linked?'привязан':'номер не подтверждён'}</div>
+      <div>Телефон · ${esc(profile?.phoneMask||'не указан')}</div>
+      <div><button data-section="calendar">Календарь</button></div></section>`;
+}
+
 function renderPeople() {
   main.innerHTML=header('Сотрудники','Допуск по номеру телефона, роли и доступ к расписанию.','<button class="primary" data-person="new">Добавить сотрудника</button>')+
     (people.length?'<div class="search-bar">'+field('Поиск по имени','people-search','','search')+'</div>':'')+
@@ -419,7 +501,14 @@ function renderJournal() {
     ${events.length?events.map(n=>`<div class="item"><div><strong>${esc(n.type)}</strong> · ${esc(n.role)}<br><small>${esc(getPerson(n.personId)?.name)} · ${format(n.date)} · ${localTime(n.at)}</small>${n.reason?`<small class="row-note">${esc(n.reason)}</small>`:''}</div>${pill(esc(n.status==='Доставлено'?'Принято Telegram':n.status),n.status.includes('недоступна')?'warn':'')}</div>`).join(''):'<p>Здесь появятся назначения, замены, отмены и ответы участников.</p>'}</div>`;
 }
 const adminSections=[['week','Расписание'],['people','Сотрудники'],['calendar','Календарь'],['journal','Уведомления']];
-const miniSections=[['week','Неделя'],['mine','Мои роли'],['calendar','Календарь']];
+const miniSections=[
+  ['week','Расписание','M5 5h14v15H5z M8 3v4m8-4v4M5 10h14'],
+  ['mine','Мои задачи','M6 4h12v17H6z M9 12l2 2 4-5'],
+  ['profile','Профиль','M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM4 21a8 8 0 0 1 16 0']
+];
+const miniNav=()=>miniSections.map(([key,title,icon])=>`<button data-section="${key}" ${section===key||(section==='calendar'&&key==='profile')?'class="active" aria-current="page"':''}>
+  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="${icon}"/></svg>
+  <span>${title}</span></button>`).join('');
 const navLinks=sections=>sections.map(([key,title])=>`<button data-section="${key}" ${section===key?'class="active" aria-current="page"':''}>${title}</button>`).join('');
 const localTime=at=>new Intl.DateTimeFormat('ru',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Irkutsk'}).format(new Date(at));
 function renderAccount() {
@@ -467,8 +556,13 @@ async function refresh() {
   model=await request('/api/bootstrap?from='+today);
   people=model.people||[];
   nav.hidden=!mini;
-  if (mini) nav.innerHTML=navLinks(miniSections);
+  if (mini) {
+    nav.innerHTML=miniNav();
+    const back=window.Telegram?.WebApp?.BackButton;
+    if (closeDetail) back?.show(); else back?.hide();
+  }
   renderAccount();
+  if (mini&&section==='profile') return renderMiniProfile();
   if (section==='calendar') return renderCalendar();
   if (section==='people') return renderPeople();
   if (section==='journal') return renderJournal();
@@ -532,7 +626,12 @@ document.addEventListener('click',event=>{
   }
   const {section:next,go,action,role,category:filter,person,event:id,date:occurrence,mini:operation,id:roleId,active}=button.dataset;
   task(async()=>{
+    if (mini&&button.dataset.closeTask) {
+      openCloseDetail(button.dataset.closeTask==='open');
+      return refresh();
+    }
     if (next) {
+      if (mini&&closeDetail) openCloseDetail(false);
       section=next;
       archiveView=false;
       if (panel.open) {panelOpener=null; panel.close();}
@@ -618,6 +717,9 @@ async function start() {
     init=telegram?.initData||init;
     telegram?.ready();
     telegram?.expand();
+    if (telegram?.BackButton) {
+      telegram.BackButton.onClick(()=>{if(closeDetail){openCloseDetail(false);task(refresh);}});
+    }
     if (telegram) {
       const safeArea=()=>{
         for (const edge of ['top','bottom']) {
@@ -633,7 +735,7 @@ async function start() {
   try {
     if (mini&&!demo) {
       const session=await request('/api/bootstrap?from='+today);
-      if (!requestedWeek&&session.nextPublished) date=session.nextPublished;
+      if (!requestedWeek&&!closeDetail&&session.nextPublished) date=session.nextPublished;
     }
     await refresh();
   } catch(error) {
