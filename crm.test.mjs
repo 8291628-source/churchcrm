@@ -599,3 +599,69 @@ test('длинный командный выпуск содержит полны
   assert.ok(messages.every((row,i)=>row.text.length<4096&&row.text.includes(`версия 1 · ${i+1}/${messages.length}`)));
   assert.match(messages.map(row=>row.text.split('\n').slice(1).join('\n')).join(''),/Пункт 59/);
 });
+
+test('архивные назначения закрыты, повтор не создаёт дубликаты и не трогает ручной черновик',async t=>{
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH});
+  const {botStore}=await import('./deliver.mjs');
+  const {archiveEntries,archiveDraft}=await import('./archive.mjs');
+  const {planArchiveImport}=await import('./archive-import.mjs');
+  const {roles}=await import('./model.mjs');
+  const store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  const entry=archiveEntries.find(row=>row.date==='2026-12-06');
+  const sha256='a'.repeat(64);
+  const worship=archiveDraft(entry).findIndex(row=>row.id==='worship');
+  const documents=[{date:entry.date,sha256,rows:entry.items.map((row,index)=>({
+    index,title:row.title,time:row.startLocal,section:'Синтетический раздел',credits:index===0?[
+      {function:'person',kind:'person',text:'Зоя Примерова'}, {function:'band',kind:'label',text:'Музыкальная команда'},
+      {function:'audioVisual',kind:'person',text:'Платон Примеров',detail:'Слайды'}]:index===worship?[{function:'audioVisual',kind:'person',text:'Инна Локальная',detail:'Слайды песен'}]:[]
+  }))}];
+  store.transaction(s=>{
+    const draft=archiveDraft(entry);
+    draft[0].people=['demo-1'];
+    draft.push({...roles.find(row=>row.id==='slides'),time:entry.items[worship].startLocal});
+    s.weeks[entry.date].draft=draft;
+  });
+  const state=store.read();
+  await api('/api/archive/import-preview',{documents},'demo-2',403);
+  const preview=await api('/api/archive/import-preview',{documents});
+  assert.equal(preview.result.reports[0].matchedAssignments,3);
+  assert.deepEqual(store.read(),state);
+  const hashes=new Map([[entry.date,sha256]]);
+  const imported=planArchiveImport(state,{documents},hashes);
+  assert.equal(imported.reports[0].newCards,3);
+  assert.equal(imported.reports[0].conflicts.length,1);
+  const updated=imported.state.weeks[entry.date];
+  assert.deepEqual(updated.published,state.weeks[entry.date].published);
+  assert.deepEqual(updated.draft[0],state.weeks[entry.date].draft[0]);
+  assert.equal(updated.draft.find(row=>row.id==='slides').people.length,1);
+  assert.deepEqual(updated.draft.find(row=>row.id==='worship').people,[]);
+  assert.deepEqual(imported.state.notifications,state.notifications);
+  assert.deepEqual(imported.state.history,state.history);
+  const replay=planArchiveImport(imported.state,{documents},hashes);
+  assert.equal(replay.reports[0].newCards,0);
+  assert.deepEqual(replay.state,imported.state);
+  assert.throws(()=>planArchiveImport(state,{documents},new Map([[entry.date,'b'.repeat(64)]])),/Оригинал PDF/);
+  assert.equal(imported.state.archiveAssignments[entry.date][0].assignments[2].detail,'Слайды');
+});
+
+test('карточка без телефона назначается, остаётся вне доступа, номер добавляется той же карточке',async t=>{
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH});
+  const {hasAccess}=await import('./access.mjs');
+  const create={name:'Марк Тестовый',phone:'',roles:['sound']};
+  const {result:person}=await api('/api/people',create);
+  assert.equal(person.phone,'');
+  assert.equal(hasAccess(person),false);
+  await api('/api/people/invitation',{id:person.id},null,400);
+  await api('/api/people',create,null,400);
+  const {result:{week}}=await api(first);
+  await api(first+'/draft',{rows:week.draft.map(row=>row.id==='sound'?{...row,people:[person.id]}:row)});
+  await api('/api/people',{...create,id:person.id,phone:'+79000000001'},null,400);
+  const {result:updated}=await api('/api/people',{...create,id:person.id,phone:'8 999 000 00 51'});
+  assert.equal(updated.id,person.id);
+  assert.equal(updated.phone,'+79990000051');
+  assert.equal(hasAccess(updated),false);
+  assert.deepEqual((await api(first)).result.week.draft.find(row=>row.id==='sound').people,[person.id]);
+});

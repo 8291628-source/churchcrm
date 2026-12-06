@@ -158,3 +158,27 @@ textarea{width:100%;font:inherit;padding:8px;border:1px solid var(--stroke);bord
 @media(max-width:640px){.shift-grid{grid-template-columns:minmax(0,1fr)}}
 
 .shift-editor{width:min(94vw,800px)}
+
+.readiness-bar{margin:0 0 12px}
+.readiness-bar button[aria-pressed=true]{border-color:var(--accent);background:var(--soft)}
+.date-picker-dialog{width:min(94vw,320px)}
+.week-picker{margin-block:10px}
+.date-month{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.date-month button{width:36px;height:36px;padding:0;background:#edf5ff;border-color:#cbdff5;color:#254a7b}
+.date-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;text-align:center;align-items:center}
+.date-grid small{font-size:.8rem}
+.date-cell,.date-outside{position:relative;display:grid;place-items:center;min-height:36px;padding:0;border:1px solid transparent;border-radius:9px;font-size:13px;font-weight:500}
+.date-cell[aria-pressed=true]{background:var(--accent);color:white}
+.date-cell[aria-current=date]:not([aria-pressed=true]){border-color:#766be5;color:var(--accent)}
+.date-outside,.date-cell:disabled{background:#f6f6fb;color:var(--muted)}
+.date-indicators{position:absolute;bottom:2px;display:flex;gap:3px}
+.date-legend{display:flex;gap:14px;margin:9px 0}
+.date-legend i,.date-indicators i{display:inline-block;width:6px;height:6px;border-radius:50%}
+.date-published{background:#20935c}
+.date-archive{background:#9a672b}
+.date-cell[aria-pressed=true] .date-indicators i{outline:1px solid white}
+.date-today{margin-top:5px}
+.schedule-calendar{max-width:340px;margin-bottom:12px}
+.archive-credits{display:grid;gap:2px;padding:3px 0}
+.close-summary{border:1px solid var(--stroke);border-radius:10px}
+@media(max-width:640px){.date-cell,.date-outside{min-height:40px}}
