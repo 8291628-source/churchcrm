@@ -20,7 +20,7 @@ export const roles = [
   {id:'clean',time:'17:30:30',duration:20,name:'Уборка',multiple:true},
   {id:'close',time:'17:50:30',duration:10,name:'Обход и закрытие',fixed:true},
 ].map(role=>({multiple:false,fixed:false,required:true,...role,people:[]}));
-export const eligible = (person, id) => person?.active && person.roles.includes(id) && (id !== 'close' || person.closing);
+export const eligible = (person, id) => person?.active && (id.startsWith('extra-')||person.roles.includes(id)) && (id !== 'close' || person.closing);
 
 export function addDays(date, n) {
   const value = new Date(date + 'T12:00:00Z');
@@ -30,7 +30,7 @@ export function addDays(date, n) {
 
 export function initialState(demo) {
   const people = demo ? ['Мирон Лесовой','Ева Рощина','Лада Яснева','Ася Тихова','Лев Озёрный','Тимур Речной'].map((name,i) => ({
-    id: 'demo-' + (i+1), name, groupName:name.split(' ')[0], active: true, closing: i === 4, roles: roles.filter(r => r.id !== 'close' || i === 4).map(r => r.id), telegram: ''
+    id: 'demo-' + (i+1), name, groupName:name.split(' ')[0], phone:'+7900000000'+(i+1), active: true, closing: i === 4, roles: roles.filter(r => r.id !== 'close' || i === 4).map(r => r.id), telegram: ''
   })) : [];
   const week = '2026-12-06';
   const draft = roles.map((role,i) => ({...role,people: i < 9 ? [people[i%people.length]?.id].filter(Boolean) : []}));

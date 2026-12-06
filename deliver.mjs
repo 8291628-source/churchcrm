@@ -4,7 +4,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {telegramTransport} from './telegram-transport.mjs';
-import {sendTargets,telegramLinks} from './telegram-config.mjs';
+import {hasAccess} from './access.mjs';
+import {sendTargets,telegramLinks,teamDelivery} from './telegram-config.mjs';
 import {acceptUpdate} from './bot-state.mjs';
 
 export function botStore(path) {
@@ -32,7 +33,12 @@ export function botStore(path) {
 }
 
 const retrySeconds = data => Math.max(1, Number(data.parameters?.retry_after) || 60);
-const appButton=()=>({inline_keyboard:[[{text:'Открыть расписание',web_app:{url:telegramLinks().app}}]]});
+function appButton(date) {
+  const url=new URL(telegramLinks().app);
+  if (date) url.searchParams.set('week',date);
+  return {inline_keyboard:[[{text:'Открыть расписание',web_app:{url:url.href}}]]};
+}
+const contactButton={keyboard:[[{text:'Подтвердить номер',request_contact:true}]],resize_keyboard:true,one_time_keyboard:true};
 const stamp = () => new Date().toISOString();
 const conflict = () => Object.assign(new Error('Конфликт Telegram: остановите другой poller или согласуйте переключение с webhook'), {conflict:true});
 
@@ -57,7 +63,7 @@ export async function poll(store, call, timeout = 20) {
   return 0;
 }
 
-export async function deliver(store, call, {targets} = {}) {
+export async function deliver(store, call, {targets,team=false} = {}) {
   const item = store.transaction((state,bot) => {
     if ((bot.retryAfter || 0) > Date.now()) return null;
     const reply=bot.replies?.find(row=>row.status==='Ожидает отправки' && (row.retryAfter || 0)<=Date.now());
@@ -68,11 +74,12 @@ export async function deliver(store, call, {targets} = {}) {
     for (const row of state.notifications) {
       if (row.type==='Координатору' || row.status!=='Ожидает отправки' || (row.retryAfter || 0)>Date.now()) continue;
       const person = state.people.find(p=>p.id===row.personId && p.active);
-      if (!person?.telegram || person.telegram!==row.telegram) {
+      if (!hasAccess(person) || person.telegram!==row.telegram) {
         row.status='Личная доставка недоступна';
+        row.reason='Доступ отозван или номер не подтверждён';
         continue;
       }
-      if (targets && !targets.includes(row.telegram)) continue;
+      if (targets && !targets.includes(row.telegram) && !(row.team&&team)) continue;
       row.status='Отправляется';
       row.claimedAt=stamp();
       return {...row};
@@ -81,14 +88,17 @@ export async function deliver(store, call, {targets} = {}) {
   });
   if (!item) return false;
 
-  let status='Доставка не подтверждена', retryAfter, success=false;
+  let status='Доставка не подтверждена', retryAfter, reason, success=false;
   try {
-    const text=item.reply?item.text:item.type+'\n'+item.date+' · '+item.role+(item.time?' · '+item.time:'');
-    const result = await call('sendMessage',{chat_id:item.telegram,text,reply_markup:appButton()});
+    const text=item.text||item.type+'\n'+item.date+' · '+item.role+(item.time?' · '+item.time:'');
+    const result = await call('sendMessage',{chat_id:item.telegram,text,reply_markup:item.requestContact?contactButton:appButton(item.team?item.date:null)});
     if (result.status===200 && result.data.ok===true) {
       status='Принято Telegram';
       success=true;
-    } else if ([400,403].includes(result.status)) status='Личная доставка недоступна';
+    } else if ([400,403].includes(result.status)) {
+      status='Личная доставка недоступна';
+      reason=result.status===403?'Бот заблокирован или личные сообщения отключены':'Откройте личный чат бота и нажмите Start';
+    }
     else if (result.status===401) status='Ошибка авторизации бота';
     else if (result.status===429) {
       status='Ожидает отправки';
@@ -100,7 +110,7 @@ export async function deliver(store, call, {targets} = {}) {
   store.transaction((state,bot) => {
     const rows=item.reply?bot.replies:state.notifications;
     const row=rows.find(n=>n.id===item.id);
-    Object.assign(row,{status,retryAfter});
+    Object.assign(row,{status,retryAfter,reason});
     if (success) bot.lastSuccess=stamp();
     if (retryAfter) bot.retryAfter=retryAfter;
     if (item.reply && !retryAfter) bot.replies=rows.filter(n=>n!==row);
@@ -131,7 +141,7 @@ async function run() {
       let pause=0;
       try {
         pause=await poll(store,call);
-        if (!pause && !stopped) await deliver(store,call,{targets});
+        if (!pause && !stopped) for (let i=0;i<30&&!stopped;i++) {if (!await deliver(store,call,{targets,team:teamDelivery()})) break;}
       } catch(error) {
         if (error.conflict) throw error;
         store.transaction((_,bot)=>{bot.worker='Связь недоступна';});

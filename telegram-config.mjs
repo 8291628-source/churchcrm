@@ -11,3 +11,7 @@ export function telegramLinks(env=process.env) {
   if (!/^[a-z][a-z0-9_]{4,31}$/i.test(botName)) throw new Error('Некорректный TELEGRAM_BOT_USERNAME');
   return {app:new URL('/mini',origin).href,bot:'https://t.me/'+botName,botName};
 }
+
+export function teamDelivery(env=process.env) {
+  return env.DEMO!=='1' && env.TELEGRAM_SEND_ENABLED==='1' && env.TELEGRAM_TEAM_SEND_ENABLED==='1' && !env.TELEGRAM_PILOT_CHAT_ID;
+}

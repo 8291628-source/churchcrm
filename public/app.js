@@ -18,7 +18,10 @@ function moveDate(date,days) {
 }
 const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Irkutsk',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 const currentSunday=moveDate(today,(7-new Date(today+'T12:00Z').getUTCDay())%7);
-let date=currentSunday, month=today.slice(0,7), hasPrevious=false, firstWeek=false;
+const linkedWeek=new URLSearchParams(location.search).get('week');
+const requestedWeek=mini&&/^\d{4}-\d{2}-\d{2}$/.test(linkedWeek||'')&&Number.isFinite(Date.parse(linkedWeek))&&new Date(linkedWeek).getUTCDay()===0?linkedWeek:null;
+let archiveView=false, archive;
+let date=requestedWeek||currentSunday, recipientCount=0, month=today.slice(0,7), hasPrevious=false, firstWeek=false;
 let section='week', category='youth', demoPerson='demo-1', init='', model, week, people, demo=false, toastTimer, repeating={};
 const apiWeek=(action='')=>'/api/weeks/'+date+(action?'/'+action:'');
 function message(text) {
@@ -55,8 +58,56 @@ function weekBar(label='') {
     <button data-go="7" aria-label="Следующая неделя">›</button><button data-action="current-week">Текущая неделя</button>
     <label class="date-picker">Дата <input aria-label="Дата недели" id="week-date" type="date" value="${date}"></label></div>${label}</div>`;
 }
+function dateAndDuration(row) {return `${esc(row.startLocal)} · ${durationText({duration:row.durationSeconds/60})}`;}
+async function renderArchive() {
+  archive=(await request('/api/archive')).entries;
+  main.innerHTML=header('Архив расписаний','Прошлые планы для справки.','<button data-action="live-week">К текущей неделе</button>')+
+    `<div class="stack">${archive.map(entry=>`<section class="card stack"><h2>${esc(entry.date.split('-').reverse().join('.'))}</h2>
+      <p>${esc(entry.sourceFilename)} · ${esc(entry.items[0].startLocal)}–${esc(entry.endLocal)} · Иркутск</p>
+      ${entry.sourceDateNote?`<p class="archive-warning">${esc(entry.sourceDateNote)}</p>`:''}
+      <div class="actions"><button data-archive-detail="${entry.date}">Открыть расписание</button>
+      <button data-archive-copy="${entry.date}">Создать черновик на основе</button>
+      ${entry.hasDocument?`<a href="/api/archive/document?date=${entry.date}" target="_blank" rel="noopener">Оригинал PDF</a>`:
+        `<button data-archive-upload="${entry.date}">Добавить PDF</button>`}</div></section>`).join('')}</div>`;
+}
+function archiveAction(button) {
+  const {archiveDetail,archiveCopy,archiveUpload}=button.dataset;
+  const entry=archive.find(e=>e.date===(archiveDetail||archiveCopy||archiveUpload));
+  if (archiveDetail) return modal('Расписание · '+entry.date,
+    (entry.sourceDateNote?`<p class="archive-warning">${esc(entry.sourceDateNote)}</p>`:'')+
+    `<ul class="archive-timeline">${entry.items.map(row=>`<li><strong>${dateAndDuration(row)}</strong> · ${esc(row.title)}
+      ${row.kind==='marker_or_parallel'?pill('Параллельный маркер'):''}</li>`).join('')}</ul>`,async()=>{},'Готово');
+  if (archiveCopy) return modal('Создать черновик на основе '+entry.date,
+    field('Будущее воскресенье','archiveDate',currentSunday>today?currentSunday:moveDate(currentSunday,7),'date',`min="${moveDate(today,1)}" required`),
+    async form=>{
+      const target=form.get('archiveDate');
+      await request('/api/weeks/'+encodeURIComponent(target)+'/create',{archive:entry.date});
+      date=target;
+      archiveView=false;
+    },'Создать черновик');
+  return modal('Добавить оригинал PDF',
+    `<p>${esc(entry.sourceFilename)} · до 2 МБ</p><label class="field">PDF<input name="pdf" type="file" accept="application/pdf,.pdf" required></label>`+
+    (entry.sourceDateNote?`<p class="archive-warning">${esc(entry.sourceDateNote)}</p>`+check('Подтверждаю дату 06.12.2026','confirm',false):''),
+    async form=>{
+      const pdf=form.get('pdf');
+      if (pdf.size>2*1024*1024) throw new Error('Файл превышает 2 МБ');
+      const data=await new Promise((resolve,reject)=>{
+        const reader=new FileReader();
+        reader.onload=()=>resolve(reader.result.split(',')[1]);
+        reader.onerror=()=>reject(new Error('Файл не прочитан'));
+        reader.readAsDataURL(pdf);
+      });
+      return request('/api/archive/document',{date:entry.date,filename:pdf.name,data,confirm:form.has('confirm')});
+    },'Сохранить PDF');
+}
+function addItem() {
+  modal('Добавить пункт',field('Название','name','','text','required maxlength="100"')+
+    field('Время','time','15:00','time','required step="1"')+field('Длительность, секунд','duration',60,'number','min="1" required')+
+    check('Нужен ответственный','required',false),
+    form=>request(apiWeek('item'),{name:form.get('name'),time:form.get('time'),duration:Number(form.get('duration')),required:form.has('required')}));
+}
 function getPerson(id){return people.find(p=>p.id===id);}
-function allowed(p,id){return p.active&&p.roles.includes(id)&&(id!=='close'||p.closing);}
+function allowed(p,id){return p.active&&(id.startsWith('extra-')||p.roles.includes(id))&&(id!=='close'||p.closing);}
 const readiness={empty:['Без ответственного','warn'],pending:['Ждёт ответа',''],declined:['Нужна замена','warn'],confirmed:['Подтверждён','ok'],optional:['Без назначения','']};
 const displayTime=value=>value.slice(0,5);
 const durationText=row=>{
@@ -80,14 +131,14 @@ function deltaText(seconds) {
   return (seconds>0?'+':'−')+duration;
 }
 function renderAdminWeek() {
-  const actions=week ? '<button data-action="shift">Сдвиг времени</button><button class="primary" data-action="publish">Опубликовать</button>'
+  const actions=week ? '<button data-action="item">Добавить пункт</button><button data-action="shift">Сдвиг времени</button><button class="primary" data-action="publish">Опубликовать</button>'
     : '';
   const changed=week&&JSON.stringify(week.draft)!==JSON.stringify(week.published);
-  main.innerHTML=header('Расписание служения','Назначьте команду и проверьте ответы на воскресенье.',actions)+weekBar(
+  main.innerHTML=header('Расписание служения','Назначьте команду и проверьте ответы на воскресенье.',actions+'<button data-action="archive">Архив</button>')+weekBar(
     changed?pill('Черновик'+(week.version?' · опубликована версия '+week.version:'')):week?pill('Версия '+week.version,'ok'):'');
   if (!week) {
     main.innerHTML+=`<section class="card stack setup"><h2>${firstWeek?'Подготовьте первое воскресенье':'Подготовьте воскресенье'}</h2>
-      <p>${format(date)} · Иркутск</p><p class="muted">Создать план → Добавить людей → Опубликовать</p>
+      <p>${format(date)} · Иркутск</p><p class="muted">Создать план → Добавить сотрудников → Опубликовать</p>
       <div class="actions"><button class="primary" data-action="create">Создать черновик из шаблона</button>
       <button data-action="copy" ${hasPrevious?'':'disabled'}>Копировать прошлую неделю</button></div>
       <details><summary>Посмотреть состав шаблона</summary>${model.roles.map(r=>`<div>${esc(r.time)} · ${esc(r.name)}</div>`).join('')}</details>
@@ -251,15 +302,16 @@ function renderMiniWeek() {
     }).join('')}</div>`;
 }
 function renderPeople() {
-  const title=people.length?'Добавить человека':'Добавить первого человека';
-  main.innerHTML=header('Люди','Участники, допуски и привязка Telegram.',`<button class="primary" data-person="new">${title}</button>`)+
+  main.innerHTML=header('Сотрудники','Допуск по номеру телефона, роли и доступ к расписанию.','<button class="primary" data-person="new">Добавить сотрудника</button>')+
     (people.length?'<div class="search-bar">'+field('Поиск по имени','people-search','','search')+'</div>':'')+
-    `<div class="card">${people.length?people.map(p=>`<div class="item" data-name="${esc(p.name.toLowerCase())}">
-      <div><strong>${esc(p.name)}</strong><br><small>${p.active?'Активен':'Неактивен'} · ${p.telegram?(p.deliveryUnavailable?'Доставка недоступна':'Telegram связан'):p.invitationExpires>Date.now()?'Приглашение выдано':'Telegram не привязан'}${p.closing?' · допуск к закрытию':''}</small>
+    `<div class="card">${people.length?people.map(p=>{
+      const authorized=p.phone&&p.phoneVerified===p.phone&&p.telegram&&p.telegramVerified===p.telegram;
+      const phone=p.phone?p.phone.slice(0,2)+' ••• ••• •• '+p.phone.slice(-2):'Номер не добавлен';
+      return `<div class="item" data-name="${esc(p.name.toLowerCase())}">
+      <div><strong>${esc(p.name)}</strong><br><small>${esc(phone)} · ${p.active?(authorized?'Авторизован':'Ждёт входа'):'Отключён'}${p.deliveryUnavailable?' · Доставка недоступна':''}${p.closing?' · допуск к закрытию':''}</small>
       <small>${model.roles.filter(r=>p.roles.includes(r.id)).map(r=>esc(r.name)).join(' · ')}</small></div>
-      <div class="actions"><button data-person="${esc(p.id)}">Изменить</button>
-      ${p.active&&!p.telegram?`<button data-invite="${esc(p.id)}">Создать ссылку</button>
-      ${p.invitationExpires>Date.now()?`<button data-revoke="${esc(p.id)}">Отозвать ссылку</button>`:''}`:''}</div></div>`).join(''):'Справочник пока пуст.'}</div>`;
+      <button data-person="${esc(p.id)}">Изменить</button></div>`;
+    }).join(''):'Список пока пуст. Добавьте имя и номер телефона сотрудника.'}</div>`;
   const search=main.querySelector('[name="people-search"]');
   if (search) search.oninput=()=>main.querySelectorAll('[data-name]').forEach(row=>{
     row.hidden=!row.dataset.name.includes(search.value.trim().toLowerCase());
@@ -267,10 +319,14 @@ function renderPeople() {
 }
 function editPerson(id) {
   const person=getPerson(id)||{active:true,roles:[]};
-  modal(person.name||'Новый участник',field('Имя','name',person.name,'text','required maxlength="100"')+field('Имя для сообщения в группу','groupName',person.groupName,'text','maxlength="32"')+
+  modal(person.name||'Новый сотрудник',field('Имя','name',person.name,'text','required maxlength="100"')+
+    field('Номер телефона','phone',person.phone,'tel','required placeholder="+7 900 000 00 01"')+
+    field('Имя для сообщения в группу','groupName',person.groupName,'text','maxlength="32"')+
     check('Активен','active',person.active)+check('Допуск к закрытию','closing',person.closing)+
+    (person.telegram?check('Отозвать подтверждение номера','unlink',false):'')+
     `<fieldset><legend>Разрешённые роли</legend>${model.roles.map(r=>check(r.name,'roles',person.roles.includes(r.id),r.id)).join('')}</fieldset>`,
-    form=>request('/api/people',{id:person.id,name:form.get('name'),groupName:form.get('groupName'),telegram:form.has('unlink')?'':undefined,active:form.has('active'),closing:form.has('closing'),roles:form.getAll('roles')}));
+    form=>request('/api/people',{id:person.id,name:form.get('name'),phone:form.get('phone'),groupName:form.get('groupName'),
+      unlink:form.has('unlink'),active:form.has('active'),closing:form.has('closing'),roles:form.getAll('roles')}));
 }
 let calendar, journalFilter='';
 async function renderCalendar() {
@@ -324,9 +380,9 @@ function renderJournal() {
     <div><dt>Процесс</dt><dd>${esc(model.telegramState.worker)}</dd></div><div><dt>Режим доставки</dt><dd>${esc(model.telegramState.mode)}</dd></div>
     <div><dt>Привязано</dt><dd>${model.telegramState.linked}</dd></div><div><dt>Последнее успешное обращение</dt><dd>${model.telegramState.lastSuccess?new Intl.DateTimeFormat('ru',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Irkutsk'}).format(new Date(model.telegramState.lastSuccess)):'Нет данных'}</dd></div>
     </dl></section>`+`<div class="card stack"><label class="field">Статус доставки<select id="journal-filter"><option value="">Все статусы</option>${[...new Set(model.notifications.map(n=>n.status))].map(s=>`<option value="${esc(s)}" ${s===journalFilter?'selected':''}>${esc(s)}</option>`).join('')}</select></label>
-    ${events.length?events.map(n=>`<div class="item"><div><strong>${esc(n.type)}</strong> · ${esc(n.role)}<br><small>${esc(getPerson(n.personId)?.name)} · ${format(n.date)} · ${localTime(n.at)}</small></div>${pill(esc(n.status==='Доставлено'?'Принято Telegram':n.status),n.status.includes('недоступна')?'warn':'')}</div>`).join(''):'<p>Здесь появятся назначения, замены, отмены и ответы участников.</p>'}</div>`;
+    ${events.length?events.map(n=>`<div class="item"><div><strong>${esc(n.type)}</strong> · ${esc(n.role)}<br><small>${esc(getPerson(n.personId)?.name)} · ${format(n.date)} · ${localTime(n.at)}</small>${n.reason?`<small class="row-note">${esc(n.reason)}</small>`:''}</div>${pill(esc(n.status==='Доставлено'?'Принято Telegram':n.status),n.status.includes('недоступна')?'warn':'')}</div>`).join(''):'<p>Здесь появятся назначения, замены, отмены и ответы участников.</p>'}</div>`;
 }
-const adminSections=[['week','Расписание'],['people','Люди'],['calendar','Календарь'],['journal','Уведомления']];
+const adminSections=[['week','Расписание'],['people','Сотрудники'],['calendar','Календарь'],['journal','Уведомления']];
 const miniSections=[['week','Неделя'],['mine','Мои роли'],['calendar','Календарь']];
 const navLinks=sections=>sections.map(([key,title])=>`<button data-section="${key}" ${section===key?'class="active" aria-current="page"':''}>${title}</button>`).join('');
 const localTime=at=>new Intl.DateTimeFormat('ru',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Irkutsk'}).format(new Date(at));
@@ -380,7 +436,9 @@ async function refresh() {
   if (section==='calendar') return renderCalendar();
   if (section==='people') return renderPeople();
   if (section==='journal') return renderJournal();
+  if (archiveView&&!mini) return renderArchive();
   const result=await request(apiWeek());
+  recipientCount=result.recipientCount||0;
   week=result.week;
   repeating=result.repeating||{};
   firstWeek=result.firstWeek;
@@ -441,6 +499,7 @@ document.addEventListener('click',event=>{
   task(async()=>{
     if (next) {
       section=next;
+      archiveView=false;
       if (panel.open) {panelOpener=null; panel.close();}
       await refresh();
       const heading=main.querySelector('h1');
@@ -453,22 +512,11 @@ document.addEventListener('click',event=>{
     else if (button.dataset.month) {
       const [y,m]=month.split('-').map(Number);
       month=button.dataset.month==='today'?today.slice(0,7):new Date(Date.UTC(y,m-1+Number(button.dataset.month),1)).toISOString().slice(0,7);
-    } else if (button.dataset.invite) {
-      const result=await request('/api/people/invitation',{id:button.dataset.invite});
-      await refresh();
-      modal('Приглашение в Telegram',field('Одноразовая ссылка на 24 часа','url',result.url,'url','readonly')+
-        '<button type="button" id="copy-invitation">Скопировать ссылку</button><p>Передайте ссылку лично участнику. Она погасится после /start.</p>',async()=>{},'Готово');
-      dialog.querySelector('#copy-invitation').onclick=()=>task(async()=>{
-        const field=dialog.querySelector('[name="url"]');
-        field.select();
-        if (navigator.clipboard) await navigator.clipboard.writeText(result.url);
-        else if (!document.execCommand('copy')) throw new Error('Скопируйте выделенную ссылку');
-        message('Ссылка скопирована');
-      });
-      return;
-    } else if (button.dataset.revoke) {
-      await request('/api/people/invitation',{id:button.dataset.revoke,revoke:true});
-    }
+    } else if (action==='archive'||action==='live-week') {
+      archiveView=action==='archive';
+    } else if (button.dataset.archiveDetail || button.dataset.archiveCopy || button.dataset.archiveUpload) {
+      return archiveAction(button);
+    } else if (action==='item') return addItem();
     else if (filter) category=filter;
     else if (button.dataset.actual) return actualDialog(button.dataset.actual,button.dataset.mark);
     else if (button.dataset.suggestShift) return shiftDialog(button.dataset.suggestShift);
@@ -487,13 +535,16 @@ document.addEventListener('click',event=>{
         return (r.required!==false&&!r.people.length)||r.people.some(id=>old?.time!==r.time||old?.duration!==r.duration||week.responses[r.id]?.[id]!=='confirmed');
       });
       return modal('Публикация недели',
-        (differences.length?`<div><h3>Изменения</h3>${differences.map(r=>{
+        (differences.length?`<details><summary>Изменения · ${differences.length}</summary>${differences.map(r=>{
           const old=week.published.find(p=>p.id===r.id);
           const names=ids=>ids.map(id=>getPerson(id)?.name).filter(Boolean).map(esc).join(', ')||'без назначения';
           return `<div>${r.time} · ${esc(r.name)} · ${names(old?.people||[])} → ${names(r.people)}</div>`;
-        }).join('')}</div>`:'<p>План совпадает с опубликованной версией.</p>')+
-        (open.length?`<div><h3>Роли без подтверждения</h3>${open.map(r=>esc(r.name)).join(', ')}</div>`:''),
-        async()=>{await request(apiWeek('publish'),{ack:true});message(differences.length?'План опубликован':'План уже опубликован');},open.length?'Опубликовать с пробелами':'Опубликовать');
+        }).join('')}</details>`:'<p>План совпадает с опубликованной версией.</p>')+
+        (open.length?`<details open><summary>Роли без подтверждения · ${open.length}</summary><p>${open.map(r=>esc(r.name)).join(', ')}</p></details>`:'')+
+        `<p>${format(date)} · версия ${week.version+(differences.length?1:0)} · допущенных адресатов ${recipientCount}</p><small>Режим доставки · ${esc(model.telegramState.mode)}</small>`+
+        check('Отправить опубликованный план всей допущенной команде','team',false),
+        async form=>{await request(apiWeek('publish'),{ack:true,team:form.has('team')});message(differences.length?'План опубликован':'План уже опубликован');},
+        open.length?'Опубликовать с пробелами':'Подтвердить публикацию');
     } else if (action==='create'||action==='copy') await request(apiWeek('create'),{copy:action==='copy'});
     else if (operation==='suggest') {
       const row=week.published.find(r=>r.id===roleId);
@@ -544,16 +595,28 @@ async function start() {
   try {
     if (mini&&!demo) {
       const session=await request('/api/bootstrap?from='+today);
-      if (session.nextPublished) date=session.nextPublished;
+      if (!requestedWeek&&session.nextPublished) date=session.nextPublished;
     }
     await refresh();
   } catch(error) {
     if (mini) {
       main.innerHTML=header('Расписание команды','')+(error.status===401||error.status===403?
-        '<section class="card stack"><h2>Нужна личная ссылка</h2><p>Попросите координатора создать приглашение. Откройте ссылку и нажмите Start в боте.</p><a href="'+esc(config.botUrl)+'">Открыть бота</a></section>':
+        '<section class="card stack"><h2>Подтвердить номер</h2><p>Доступ не открыт. Попроси администратора добавить твой номер в «Сотрудники».</p><button class="primary" id="confirm-phone">Подтвердить номер</button><button id="retry-mini">Попробовать ещё раз</button><a href="'+esc(config.botUrl)+'">Открыть бота</a><p role="status" id="phone-status"></p></section>':
         '<section class="card stack"><p role="alert">Расписание не загрузилось.</p><button id="retry-mini">Повторить</button></section>');
       const retry=main.querySelector('#retry-mini');
       if (retry) retry.onclick=()=>task(start);
+      const confirm=main.querySelector('#confirm-phone');
+      if (confirm) confirm.onclick=()=>{
+        const status=main.querySelector('#phone-status');
+        const telegram=window.Telegram?.WebApp;
+        const openBot=()=>{location.href=config.botUrl;};
+        if (!telegram?.requestContact || !init || (telegram.isVersionAtLeast && !telegram.isVersionAtLeast('6.9'))) return openBot();
+        try {
+          telegram.requestContact(sent=>{
+            status.textContent=sent?'Номер отправлен. Когда бот подтвердит его, нажмите «Попробовать ещё раз».':'Без подтверждения номера войти нельзя.';
+          });
+        } catch {openBot();}
+      };
       return;
     }
     if (error.status!==401) {main.textContent=error.message;return;}
