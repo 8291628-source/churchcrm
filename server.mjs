@@ -4,7 +4,9 @@ import {createHmac, randomBytes, randomUUID, timingSafeEqual} from 'node:crypto'
 import {mkdirSync, readFileSync} from 'node:fs';
 import {dirname} from 'node:path';
 import {scheduleTime,secondsOf,shiftPlan,roleStatus} from './public/schedule.js';
-import {sendTargets,telegramLinks} from './telegram-config.mjs';
+import {normalizePhone,hasAccess} from './access.mjs';
+import {archiveEntries,archiveDocument,archiveDraft,pdfMaxBytes} from './archive.mjs';
+import {sendTargets,telegramLinks,teamDelivery} from './telegram-config.mjs';
 import {issueInvitation} from './bot-state.mjs';
 import {addDays, checklist, eligible, initialState, isOccurrence, occurrences, roles} from './model.mjs';
 
@@ -23,12 +25,20 @@ if (db.prepare('PRAGMA user_version').get().user_version === 0) {
 db.prepare('INSERT OR IGNORE INTO state VALUES(1,?)').run(JSON.stringify(initialState(demo)));
 const get = db.prepare('SELECT body FROM state WHERE id=1');
 const save = db.prepare('UPDATE state SET body=? WHERE id=1');
+db.exec('CREATE TABLE IF NOT EXISTS archive_pdf (date TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, content BLOB NOT NULL)');
+const storedPdf=db.prepare('SELECT content FROM archive_pdf WHERE date=?');
+const existingPdf=db.prepare('SELECT 1 FROM archive_pdf WHERE date=? OR hash=?');
+const savePdf=db.prepare('INSERT INTO archive_pdf VALUES(?,?,?)');
+const archivePdfDates=db.prepare('SELECT date FROM archive_pdf');
 const sessions = new Map();
 const demoSignedOut = '00';
 
 function fail(status, message) { throw Object.assign(new Error(message), {status}); }
 function requireValue(ok, message) { if (!ok) fail(400,message); }
 function equal(a,b) { return a.length === b.length && timingSafeEqual(a,b); }
+function todayIrkutsk() {
+  return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Irkutsk',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+}
 function validDate(date) {
   return typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) && addDays(date,0) === date;
 }
@@ -53,8 +63,8 @@ function identity(req,state) {
   const sessionId = req.headers.cookie?.match(/(?:^|; )crm_session=([a-f0-9]+)/)?.[1];
   if (req.headers['x-telegram-init']) {
     const id = telegramIdentity(req.headers['x-telegram-init']);
-    const person=state.people.find(p=>p.active && p.telegram===id);
-    if (!person) fail(403,'Telegram не привязан. Попросите координатора создать приглашение.');
+    const person=state.people.find(p=>hasAccess(p) && p.telegram===id);
+    if (!person) fail(403,'Доступ не открыт. Попроси администратора добавить твой номер в «Сотрудники».');
     return {person};
   }
   if (demo && req.headers['x-demo-person']) return {person:state.people.find(p=>p.active && p.id===req.headers['x-demo-person'])};
@@ -76,7 +86,7 @@ function eventFields(input) {
 function notify(state,personId,type,date,role,time) {
   const person=state.people.find(p=>p.id===personId);
   state.notifications.push({id:randomUUID(),personId,type,date,role,time,telegram:person?.telegram||'',at:new Date().toISOString(),
-    status: !person?.telegram && type !== 'Координатору' ? 'Личная доставка недоступна' : !targets.includes(person?.telegram) ? 'Тестовый журнал' : 'Ожидает отправки'});
+    status: !hasAccess(person) && type !== 'Координатору' ? 'Личная доставка недоступна' : !targets.includes(person?.telegram) ? 'Тестовый журнал' : 'Ожидает отправки'});
 }
 function inbox(state) {
   const read=state.adminRead || {};
@@ -84,6 +94,32 @@ function inbox(state) {
   return {through:records[0]?{id:records[0].id,at:records[0].at}:null,unread:records.filter(n=>!read[n.id]).length,items:records.slice(0,20).map(n=>({
     id:n.id,type:n.type,role:n.role,at:n.at,read:!!read[n.id]
   }))};
+}
+function recipients(state) {return state.people.filter(hasAccess);}
+function queueTeam(state,week,date) {
+  if (week.teamVersion===week.version) return;
+  for (const row of state.notifications) {
+    if (row.team && row.date===date && row.status==='Ожидает отправки') {
+      row.status='Заменено новой версией';
+      row.reason='Выпущена более свежая версия расписания';
+    }
+  }
+  const {text}=shareWeek(state,week,date);
+  const title=week.teamVersion?'Расписание обновлено':'Расписание служения';
+  const parts=[''];
+  for (const char of text) {
+    if (parts.at(-1).length+char.length>3700) parts.push('');
+    parts[parts.length-1]+=char;
+  }
+  for (const p of recipients(state)) {
+    for (const [i,part] of parts.entries()) {
+      state.notifications.push({id:randomUUID(),personId:p.id,telegram:p.telegram,team:true,type:title,
+        date,role:'Версия '+week.version,version:week.version,at:new Date().toISOString(),
+        text:title+' · версия '+week.version+(parts.length>1?` · ${i+1}/${parts.length}`:'')+'\n'+part,
+        status:teamDelivery()||targets.includes(p.telegram)?'Ожидает отправки':'Тестовый журнал'});
+    }
+  }
+  week.teamVersion=week.version;
 }
 function shareWeek(state,week,date) {
   const formatDate=new Intl.DateTimeFormat('ru',{dateStyle:'long',timeZone:'UTC'});
@@ -98,13 +134,13 @@ function shareWeek(state,week,date) {
     return label?[row.name+' — '+label]:[];
   });
   const text=[`Служение · ${formatDate.format(new Date(date+'T12:00Z'))} · версия ${week.version}`,`Начало ${start}, Иркутск`,'',...items,
-    ...(gaps.length?['','Открытые обязательные роли',...gaps]:[]),'',links.app].join('\n');
+    ...(gaps.length?['','Открытые обязательные роли',...gaps]:[]),'',links.app+'?week='+date].join('\n');
   return {version:week.version,text};
 }
 
 function readWeek(state, date, actor) {
   const week = state.weeks[date];
-  if (actor.admin) return {week:week || null,template:roles,repeating:state.repeating,people:state.people,hasPrevious:!!state.weeks[addDays(date,-7)],firstWeek:Object.keys(state.weeks).length===0};
+  if (actor.admin) return {recipientCount:recipients(state).length,week:week || null,template:roles,repeating:state.repeating,people:state.people,hasPrevious:!!state.weeks[addDays(date,-7)],firstWeek:Object.keys(state.weeks).length===0};
   return {week:week ? {
     version:week.version,
     personalChanges:(week.personalChanges?.[actor.person?.id] || []).filter(entry=>entry.role!=='close'||eligible(actor.person,'close')),
@@ -129,9 +165,9 @@ function api(state, actor, method, url, input) {
     demoPeople:demo?state.people.filter(p=>p.active).map(({id,name})=>({id,name})):[],
     ...(actor.admin?{inbox:inbox(state),people:state.people.map(p=>({...p,invitationExpires:state.invitations?.[p.id]?.expires||null,deliveryUnavailable:state.notifications.findLast(n=>n.personId===p.id&&n.telegram===p.telegram&&n.type!=='Координатору')?.status==='Личная доставка недоступна'})),telegramState:{
       worker:state.bot?.worker==='Работает' && Date.now()-Date.parse(state.bot.lastSuccess)>120000?'Нет связи с процессом':state.bot?.worker||'Остановлен',
-      mode:targets.length?(process.env.TELEGRAM_PILOT_CHAT_ID?'Адресный пилот':'По списку получателей'):'Тестовый журнал',
-      linked:state.people.filter(p=>p.active&&p.telegram).length,lastSuccess:state.bot?.lastSuccess||null
-    },notifications:state.notifications.slice(-100).reverse().map(({telegram,...entry})=>entry)}:{}),
+      mode:teamDelivery()?'Выпуск команде':targets.length?(process.env.TELEGRAM_PILOT_CHAT_ID?'Адресный пилот':'По списку получателей'):'Тестовый журнал',
+      linked:state.people.filter(hasAccess).length,lastSuccess:state.bot?.lastSuccess||null
+    },notifications:state.notifications.slice(-100).reverse().map(({telegram,text,...entry})=>entry)}:{}),
   };
   if (path === '/api/inbox/read' && method === 'POST') {
     if (!actor.admin) fail(403,'Только администратор');
@@ -145,6 +181,26 @@ function api(state, actor, method, url, input) {
       }
     }
     return inbox(state);
+  }
+  if (path==='/api/archive' || path==='/api/archive/document') {
+    if (!actor.admin) fail(403,'Только администратор');
+    if (path==='/api/archive' && method==='GET') return {
+      entries:archiveEntries.map(entry=>({...entry,hasDocument:archivePdfDates.all().some(row=>row.date===entry.date)}))
+    };
+    const entry=archiveEntries.find(e=>e.date===(method==='GET'?url.searchParams.get('date'):input.date));
+    if (!entry || path!=='/api/archive/document') fail(404,'Архивная дата отсутствует');
+    if (method==='GET') {
+      const file=storedPdf.get(entry.date);
+      if (!file) fail(404,'PDF ещё не добавлен');
+      return {pdf:Buffer.from(file.content),filename:entry.sourceFilename};
+    }
+    requireValue(!entry.sourceDateNote||input.confirm===true,'Подтвердите дату внутри PDF');
+    requireValue(input.filename===entry.sourceFilename,'Выберите PDF с исходным именем файла');
+    const file=archiveDocument(input.data);
+    requireValue(file,'Загрузите PDF размером до 2 МБ');
+    if (existingPdf.get(entry.date,file.hash)) fail(409,'PDF или дата уже есть в архиве');
+    savePdf.run(entry.date,file.hash,file.data);
+    return {ok:true};
   }
   if (path === '/api/calendar' && method === 'GET') {
     const from=url.searchParams.get('from'), to=url.searchParams.get('to');
@@ -168,13 +224,17 @@ function api(state, actor, method, url, input) {
     const name=String(input.name||'').trim().slice(0,100);
     const groupName=String(input.groupName??existing?.groupName??'').trim();
     requireValue(!groupName || /^[\p{L}]{1,32}$/u.test(groupName),'Для группы укажите только имя без фамилии');
-    const telegram=String(input.telegram??existing?.telegram??'').trim();
+    const phone=normalizePhone(input.phone??existing?.phone??'');
+    requireValue(phone,'Укажите номер с кодом страны');
+    requireValue(!state.people.some(p=>p!==existing&&p.phone===phone),'Этот номер уже есть в списке сотрудников');
+    const revoke=input.unlink===true || (existing && existing.phone!==phone);
+    const telegram=revoke?'':existing?.telegram||'';
     requireValue(name && (!telegram || /^\d{1,16}$/.test(telegram)), 'Укажите имя и числовой Telegram ID');
     requireValue(!telegram || !state.people.some(p=>p!==existing&&p.telegram===telegram),'Telegram ID уже привязан');
-    const person={id:existing?.id || randomUUID(),name,groupName,telegram,active:input.active!==false,closing:input.closing===true,
+    const person={id:existing?.id || randomUUID(),name,groupName,phone,telegram,phoneVerified:revoke?null:existing?.phoneVerified||null,telegramVerified:revoke?null:existing?.telegramVerified||null,active:input.active!==false,closing:input.closing===true,
       roles:roles.filter(r=>input.roles?.includes(r.id)).map(r=>r.id)};
     if (existing) {
-      if (existing.telegram && !person.telegram) state.history.push({type:'Telegram отвязан',personId:person.id,at:new Date().toISOString()});
+      if (existing.telegram && !person.telegram) state.history.push({type:'Telegram отвязан',personId:person.id,telegram:existing.telegram,at:new Date().toISOString()});
       Object.assign(existing,person);
     } else state.people.push(person);
     if ((telegram || !person.active) && state.invitations) delete state.invitations[person.id];
@@ -193,7 +253,7 @@ function api(state, actor, method, url, input) {
     if (existing) Object.assign(existing,event); else state.calendar.push(event);
     return event;
   }
-  const route=path.match(/^\/api\/weeks\/(\d{4}-\d{2}-\d{2})(?:\/(create|draft|publish|offer|respond|check|complete|late|remind|invite|suggest|actual|shift|share))?$/);
+  const route=path.match(/^\/api\/weeks\/(\d{4}-\d{2}-\d{2})(?:\/(create|draft|publish|offer|respond|check|complete|late|remind|invite|suggest|actual|shift|share|item))?$/);
   if (!route) fail(404,'Маршрут не найден');
   const [,date,action]=route;
   requireValue(validDate(date) && new Date(date).getUTCDay()===0,'Выберите воскресенье');
@@ -205,18 +265,32 @@ function api(state, actor, method, url, input) {
     return shareWeek(state,week,date);
   }
   if (method!=='POST') fail(405,'Метод недоступен');
-  if (['create','draft','publish','remind','invite','actual','shift'].includes(action) && !actor.admin) fail(403,'Только администратор');
+  if (['create','draft','publish','remind','invite','actual','shift','item'].includes(action) && !actor.admin) fail(403,'Только администратор');
   if (action==='create') {
     if (!state.weeks[date]) {
       const previous=state.weeks[addDays(date,-7)];
       if (input.copy && !previous) fail(400,'Предыдущая неделя отсутствует');
-      const source=input.copy ? previous.draft : roles.map(r=>({...r,people:state.repeating[r.id]||[]}));
+      const archived=archiveEntries.find(e=>e.date===input.archive);
+      if (input.archive) requireValue(archived && date>todayIrkutsk(),'Для архива выберите будущее воскресенье');
+      const source=archived?archiveDraft(archived):input.copy ? previous.draft : roles.map(r=>({...r,people:state.repeating[r.id]||[]}));
       state.weeks[date]=newWeek(source,state);
+      if (archived) state.weeks[date].archiveSource=archived.date;
     }
+    else if (input.archive && state.weeks[date].archiveSource!==input.archive) fail(409,'На эту дату уже есть план');
     return readWeek(state,date,actor);
   }
   const week=state.weeks[date];
   if (!week) fail(404,'План отсутствует');
+  if (action==='item') {
+    const name=typeof input.name==='string'?input.name.trim().slice(0,100):'';
+    const duration=input.duration;
+    requireValue(name && typeof input.time==='string' && scheduleTime.test(input.time) && Number.isInteger(duration) &&
+      duration>0 && secondsOf(input.time)+duration<=86400,'Проверьте название, время и длительность');
+    requireValue(week.draft.length<100,'В плане уже 100 пунктов');
+    week.draft.push({id:'extra-'+randomUUID(),name,time:input.time,duration:duration/60,people:[],multiple:true,
+      fixed:false,required:input.required===true});
+    return readWeek(state,date,actor);
+  }
   if (action==='actual') {
     const row=week.published.find(r=>r.id===input.role);
     requireValue(row && row.duration>0 && ['started','ended'].includes(input.mark)
@@ -265,6 +339,7 @@ function api(state, actor, method, url, input) {
     if (JSON.stringify(week.published)===JSON.stringify(week.draft)) {
       Object.assign(state.repeating,week.touched);
       week.touched={};
+      if (input.team===true && week.version) queueTeam(state,week,date);
       return readWeek(state,date,actor);
     }
     requireValue(week.draft.every(r=>r.people.every(id=>eligible(state.people.find(p=>p.id===id),r.id))),'Проверьте допуски назначенных участников');
@@ -283,7 +358,7 @@ function api(state, actor, method, url, input) {
         const added=!oldIds.includes(id);
         const changed=added||timing;
         responses[id]=changed?'pending':week.responses[role.id]?.[id]||'pending';
-        if (changed) notify(state,id,added?'Назначение':'Изменилось время',date,role.name,role.time);
+        if (changed && input.team!==true) notify(state,id,added?'Назначение':'Изменилось время',date,role.name,role.time);
         if (role.id==='close' && changed) {delete week.checks[id]; if (week.completed) delete week.completed[id];}
       }
       week.personalChanges ||= {};
@@ -294,7 +369,7 @@ function api(state, actor, method, url, input) {
         const personal=week.personalChanges[id] ||= [];
         personal.push({role:role.id,name:role.name,
           text:role.people.length?'Назначение передано: '+role.people.map(pid=>state.people.find(p=>p.id===pid)?.name||'Участник').join(', '):'Назначение отменено'});
-        notify(state,id,role.people.length?'Вас заменили':'Назначение отменено',date,role.name);
+        if (input.team!==true) notify(state,id,role.people.length?'Вас заменили':'Назначение отменено',date,role.name);
         if (role.id==='close') {delete week.checks[id]; if (week.completed) delete week.completed[id];}
       }
       if (!old||timing||old.note!==role.note||JSON.stringify(oldIds)!==JSON.stringify(role.people)) changes.push({role:role.id,text:role.name+' · '+role.time});
@@ -304,6 +379,7 @@ function api(state, actor, method, url, input) {
     week.touched={};
     week.published=structuredClone(week.draft);
     week.version++;
+    if (input.team===true) queueTeam(state,week,date);
     week.changes=changes;
     state.history.push({date,version:week.version,changes,at:new Date().toISOString()});
     return readWeek(state,date,actor);
@@ -357,12 +433,12 @@ function api(state, actor, method, url, input) {
   return {ok:true};
 }
 
-async function body(req) {
+async function body(req,limit=100000) {
   if (!/^application\/json(?:;|$)/i.test(req.headers['content-type']||'')) fail(415,'Ожидается JSON');
   let raw='';
   for await (const chunk of req) {
     raw+=chunk;
-    if (raw.length>100000) fail(413,'Запрос слишком большой');
+    if (raw.length>limit) fail(413,'Запрос слишком большой');
   }
   try {
     const value=JSON.parse(raw);
@@ -386,7 +462,7 @@ const server=http.createServer(async(req,res)=>{
     res.setHeader('Content-Type','application/json; charset=utf-8');
     res.setHeader('Cache-Control','no-store');
     if (url.pathname==='/api/config' && req.method==='GET') return res.end(JSON.stringify({demo,botUrl:links.bot}));
-    const input=req.method==='POST'?await body(req):{};
+    const input=req.method==='POST'?await body(req,url.pathname==='/api/archive/document'?Math.ceil(pdfMaxBytes/3)*4+1024:undefined):{};
     if (url.pathname==='/api/logout' && req.method==='POST') {
       const current=req.headers.cookie?.match(/(?:^|; )crm_session=([a-f0-9]+)/)?.[1];
       sessions.delete(current);
@@ -423,6 +499,12 @@ const server=http.createServer(async(req,res)=>{
     } catch (error) {
       if (write) db.exec('ROLLBACK');
       throw error;
+    }
+    if (url.pathname==='/api/archive/document' && req.method==='GET' && result.pdf) {
+      res.setHeader('Content-Type','application/pdf');
+      res.setHeader('Content-Security-Policy','sandbox');
+      res.setHeader('Content-Disposition',`inline; filename="${result.filename}"`);
+      return res.end(result.pdf);
     }
     res.end(JSON.stringify(result));
   } catch (error) {

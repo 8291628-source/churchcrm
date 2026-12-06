@@ -23,7 +23,7 @@ async function server(t,env) {
   } catch (error) {child.kill();throw error;}
   const close=async()=>{if(child.exitCode===null&&child.signalCode===null) child.kill();await stopped;};
   t.after(close);
-  return {close, async api(path,data,person,expected=200,extra={}) {
+  return {origin,close, async api(path,data,person,expected=200,extra={}) {
     const headers=new Headers(extra);
     if(person) headers.set('x-demo-person',person);
     if(data) headers.set('content-type','application/json');
@@ -39,6 +39,16 @@ async function temp(t) {
   const dir=await mkdtemp(join(tmpdir(),'churchcrm-test-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   return join(dir,'test.sqlite');
+}
+
+function contact(update_id,id,phone,owner=id) {
+  return {update_id,message:{from:{id},chat:{id,type:'private'},contact:{user_id:owner,phone_number:phone}}};
+}
+function sessionHeaders(token,id,age=0) {
+  const params=new URLSearchParams({auth_date:String(Math.floor(Date.now()/1000)-age),user:JSON.stringify({id})});
+  const key=createHmac('sha256','WebAppData').update(token).digest();
+  params.set('hash',createHmac('sha256',key).update([...params].map(([k,v])=>k+'='+v).join('\n')).digest('hex'));
+  return {'x-telegram-init':params.toString()};
 }
 
 test('черновик, публикация, отклик, ответ, замена, повтор и перезапуск',async t=>{
@@ -111,10 +121,16 @@ test('серия календаря и перенос отдельного со�
 
 test('сессия администратора и проверка подписи и срока Telegram',async t=>{
   const token='synthetic-test-token', password='synthetic-test-password';
-  const {api}=await server(t,{DEMO:'0',DB_PATH:await temp(t),TELEGRAM_BOT_TOKEN:token,ADMIN_PASSWORD:password});
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'0',DB_PATH,TELEGRAM_BOT_TOKEN:token,ADMIN_PASSWORD:password});
   await api('/api/bootstrap',null,null,401);
   const {cookie}=await api('/api/login',{password});
-  await api('/api/people',{name:'Тестовый участник',telegram:'12345',active:true,roles:[]},null,200,{cookie});
+  await api('/api/people',{name:'Тестовый участник',phone:'+79000000011',active:true,roles:[]},null,200,{cookie});
+  const {botStore}=await import('./deliver.mjs');
+  const {acceptUpdate}=await import('./bot-state.mjs');
+  const store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  store.transaction(s=>acceptUpdate(s,contact(1,12345,'+79000000011')));
   const signed=age=>{
     const params=new URLSearchParams({auth_date:String(Math.floor(Date.now()/1000)-age),user:'{"id":12345}'});
     const data=[...params].map(([key,value])=>key+'='+value).join('\n');
@@ -152,7 +168,7 @@ test('чистая рабочая БД, однократное создание 
   assert.deepEqual(creates[0].result,creates[1].result);
   assert.equal((await get()).week.version,0);
   assert.deepEqual((await get()).week.draft.flatMap(r=>r.people),[]);
-  await instance.api('/api/people',{name:'Первый участник'},null,200,headers);
+  await instance.api('/api/people',{name:'Первый участник',phone:'+79000000012'},null,200,headers);
   await instance.close();
   instance=await server(t,env);
   ({cookie}=await instance.api('/api/login',{password:env.ADMIN_PASSWORD}));
@@ -164,24 +180,19 @@ test('чистая рабочая БД, однократное создание 
   for (const key of ['responses','offers','checks']) assert.deepEqual(copied[key],{});
 });
 
-test('привязка через /start, отзыв, истечение, offset и вход в Mini App',async t=>{
+test('собственный контакт, отзыв, offset и вход в Mini App',async t=>{
   const {botStore,poll,verifyBot}=await import('./deliver.mjs');
   const DB_PATH=await temp(t), token='123:fake_test_key', password='fake-admin';
   const {api}=await server(t,{DEMO:'0',DB_PATH,ADMIN_PASSWORD:password,TELEGRAM_BOT_TOKEN:token});
   const {cookie}=await api('/api/login',{password});
-  const create=name=>api('/api/people',{name},null,200,{cookie}).then(x=>x.result.id);
-  const invite=id=>api('/api/people/invitation',{id},null,200,{cookie}).then(x=>new URL(x.result.url).searchParams.get('start'));
-  const person=await create('Первый'), other=await create('Второй');
-  const revoked=await invite(person);
-  await api('/api/people/invitation',{id:person,revoke:true},null,200,{cookie});
-  const code=await invite(person), expired=await invite(other);
-  const update=(update_id,id,key)=>({update_id,message:{from:{id},chat:{id,type:'private'},text:'/start '+key}});
-  const signed=id=>{
-    const params=new URLSearchParams({auth_date:String(Math.floor(Date.now()/1000)),user:JSON.stringify({id})});
-    const key=createHmac('sha256','WebAppData').update(token).digest();
-    params.set('hash',createHmac('sha256',key).update([...params].map(([k,v])=>k+'='+v).join('\n')).digest('hex'));
-    return {'x-telegram-init':params.toString()};
-  };
+  const add=async(name,phone,active=true)=> (await api('/api/people',{name,phone,active},null,200,{cookie})).result;
+  const person=await add('Первый','8 (900) 000-00-21');
+  await add('Второй','+79000000022');
+  await add('Отключённый','+79000000023',false);
+  await api('/api/people',{name:'Дубликат',phone:'+79000000021'},null,400,{cookie});
+  const invitation=(await api('/api/people/invitation',{id:person.id},null,200,{cookie})).result;
+  const code=new URL(invitation.url).searchParams.get('start');
+  const signed=id=>sessionHeaders(token,id);
   await api('/api/bootstrap',null,null,403,signed(1234));
   let store=botStore(DB_PATH);
   await verifyBot(store,async(method,payload)=>{
@@ -191,8 +202,16 @@ test('привязка через /start, отзыв, истечение, offset
   });
   assert.ok(store.read().bot.lastSuccess);
   assert.ok(!JSON.stringify(store.read()).includes(code));
-  store.transaction(s=>{s.invitations[other].expires=0;});
-  let updates=[update(1,1111,revoked),update(2,2000,expired),update(3,1234,code),update(4,1235,code)];
+  store.transaction(s=>{s.people.find(p=>p.id===person.id).telegram='1234';});
+  await api('/api/bootstrap',null,null,403,signed(1234));
+  const updates=[
+    {update_id:1,message:{from:{id:1234},chat:{id:1234,type:'private'},text:'/start '+code}},
+    contact(2,2000,'79000000022',1234),
+    contact(3,1234,'79000000021'),
+    contact(4,1235,'+79000000021'),
+    contact(5,3333,'+79000000023'),
+    contact(6,4444,'+79000000024')
+  ];
   await poll(store,async(method,payload)=>{
     assert.equal(method,'getUpdates');
     assert.equal(payload.offset,0);
@@ -202,13 +221,20 @@ test('привязка через /start, отзыв, истечение, offset
   store=botStore(DB_PATH);
   t.after(()=>store.close());
   await poll(store,async(_,payload)=>{
-    assert.equal(payload.offset,5);
+    assert.equal(payload.offset,7);
     return {status:200,data:{ok:true,result:updates}};
   },0);
-  assert.equal((await api('/api/bootstrap',null,null,200,signed(1234))).result.person,'Первый');
-  for (const id of [1111,2000,1235]) await api('/api/bootstrap',null,null,403,signed(id));
+  const own=(await api('/api/bootstrap',null,null,200,signed(1234))).result;
+  assert.equal(own.person,'Первый');
+  assert.doesNotMatch(JSON.stringify(own),/79000000021/);
+  for (const id of [2000,1235,3333,4444]) {
+    await api(first,null,null,403,signed(id));
+    await api('/api/calendar?from=2026-12-01&to=2026-12-30',null,null,403,signed(id));
+  }
   await api('/api/calendar',{title:'Нет доступа'},null,403,signed(1234));
-  await api('/api/people/invitation',{id:other},null,403,signed(1234));
+  await api('/api/people/invitation',{id:person.id},null,403,signed(1234));
+  await api('/api/people',{id:person.id,name:person.name,phone:'+79000000025'},null,200,{cookie});
+  await api('/api/bootstrap',null,null,403,signed(1234));
   await assert.rejects(poll(store,async()=>({status:409,data:{}})),/Конфликт Telegram/);
 });
 
@@ -219,7 +245,7 @@ test('доставка на имитации Telegram, 429, 403 и неодно�
   const store=botStore(DB_PATH);
   t.after(()=>store.close());
   store.transaction(s=>{
-    s.people.push({id:'person',telegram:'1234',active:true});
+    s.people.push({id:'person',telegram:'1234',active:true,phone:'+79000000015',phoneVerified:'+79000000015',telegramVerified:'1234'});
     s.notifications.push(...['a','b','c'].map(id=>({id,personId:'person',telegram:'1234',status:'Ожидает отправки',date:'2026-12-06',role:'Звук',type:'Назначение'})));
   });
   const targets={targets:['1234']};
@@ -305,7 +331,7 @@ test('бот подтверждает привязку и отправляет �
   const store=botStore(DB_PATH);
   t.after(()=>store.close());
   const message=(id,text)=>({from:{id},chat:{id,type:'private'},text});
-  const call=async()=>({status:200,data:{ok:true,result:[{update_id:3,message:message(12345,'/start '+code)},{update_id:4,message:message(12346,'/start')}]}});
+  const call=async()=>({status:200,data:{ok:true,result:[{update_id:3,message:message(12345,'/start '+code)},contact(4,12345,'79000000001')]}});
   await poll(store,call,0);
   await poll(store,call,0);
   const sent=[];
@@ -318,9 +344,10 @@ test('бот подтверждает привязку и отправляет �
   await deliver(store,send,{targets:[]});
   assert.equal(await deliver(store,send,{targets:[]}),false);
   assert.equal(sent.length,2);
-  assert.match(sent[0].text,/Аккаунт привязан/);
-  assert.match(sent[1].text,/Попросите координатора/);
-  assert.equal(sent[0].reply_markup.inline_keyboard[0][0].web_app.url,'https://crm.shinebonus.ru/mini');
+  assert.match(sent[0].text,/Подтвердите свой номер/);
+  assert.equal(sent[0].reply_markup.keyboard[0][0].request_contact,true);
+  assert.match(sent[1].text,/Номер подтверждён/);
+  assert.equal(sent[1].reply_markup.inline_keyboard[0][0].web_app.url,'https://crm.shinebonus.ru/mini');
 });
 
 test('новый шаблон сохраняет секунды, параллельность и прежнюю опубликованную неделю',async t=>{
@@ -365,7 +392,7 @@ test('текст для группы читает только опублико�
   const {result: share}=await api(first+'/share');
   assert.match(share.text,/Мирон(?! Лесовой)/);
   assert.doesNotMatch(share.text,/Лесовой|Рабочая запись/);
-  assert.match(share.text,/https:\/\/church.example.test\/mini$/);
+  assert.match(share.text,/https:\/\/church.example.test\/mini\?week=2026-12-06$/);
   assert.match(share.text,/Открытые обязательные роли/);
   const {result:{week}}=await api(first);
   await api(first+'/draft',{rows:week.draft.map(row=>row.id==='sound'?{...row,time:'13:46',note:'Рабочая запись'}:row)});
@@ -428,4 +455,102 @@ test('URL выдаётся для новых кнопок Telegram и новых
     if (prior===undefined) delete process.env.CHURCHCRM_PUBLIC_URL;
     else process.env.CHURCHCRM_PUBLIC_URL=prior;
   }
+});
+
+test('выпуск версии всей допущенной команде, даже без назначений',async t=>{
+  const DB_PATH=await temp(t), token='fake-test-token', password='fake-admin';
+  const {api}=await server(t,{DEMO:'0',DB_PATH,TELEGRAM_BOT_TOKEN:token,ADMIN_PASSWORD:password,
+    TELEGRAM_SEND_ENABLED:'1',TELEGRAM_TEAM_SEND_ENABLED:'1',TELEGRAM_PILOT_CHAT_ID:''});
+  const {cookie}=await api('/api/login',{password});
+  const admin={cookie};
+  const add=async(name,phone,active=true)=>(await api('/api/people',{name,phone,active,roles:['sound']},null,200,admin)).result;
+  const a=await add('Первый сотрудник','+79000000031');
+  const b=await add('Второй сотрудник','+79000000032');
+  await add('Отключён','+79000000033',false);
+  const {botStore,deliver}=await import('./deliver.mjs');
+  const {acceptUpdate}=await import('./bot-state.mjs');
+  const store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  store.transaction((s,bot)=>{
+    for (let i=1;i<=4;i++) acceptUpdate(s,contact(i,1000+i,'7900000003'+i));
+    bot.replies=[];
+  });
+  const created=(await api(first+'/create',{},null,200,admin)).result;
+  assert.equal(created.recipientCount,2);
+  const {draft}=created.week;
+  await api(first+'/draft',{rows:draft.map(row=>row.id==='sound'?{...row,people:[a.id]}:row)},null,200,admin);
+  assert.equal(store.read().notifications.length,0);
+  const issue=()=>api(first+'/publish',{ack:true,team:true},null,200,admin);
+  await Promise.all([issue(),issue()]);
+  const rows=store.read().notifications;
+  assert.deepEqual(rows.map(row=>row.personId).sort(),[a.id,b.id].sort());
+  assert.equal(rows[0].text,rows[1].text);
+  assert.match(rows[0].text,/13:45/);
+  assert.doesNotMatch(rows[0].text,/79000000031|Первый сотрудник/);
+  const signed=sessionHeaders(token,1002);
+  const week=(await api(first,null,null,200,signed)).result.week;
+  assert.equal(week.version,1);
+  assert.ok(week.published.every(row=>row.people.every(p=>!p.own)));
+  await api('/api/people',{id:b.id,name:b.name,phone:b.phone,active:false},null,200,admin);
+  await api(first,null,null,403,signed);
+  const sent=[];
+  const send=async(_,payload)=>{sent.push(payload);return {status:200,data:{ok:true}};};
+  await deliver(store,send,{targets:[],team:true});
+  await deliver(store,send,{targets:[],team:true});
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].chat_id,'1001');
+  assert.match(sent[0].reply_markup.inline_keyboard[0][0].web_app.url,/week=2026-12-06/);
+  assert.match(store.read().notifications.find(row=>row.personId===b.id).reason,/отозван/);
+  const changedRows=(await api(first,null,null,200,admin)).result.week.draft.map(row=>row.id==='sound'?{...row,time:'13:46',people:[]}:row);
+  await api(first+'/draft',{rows:changedRows},null,200,admin);
+  await issue();
+  assert.equal(store.read().notifications.length,3);
+  assert.match(store.read().notifications.at(-1).text,/Расписание обновлено · версия 2/);
+});
+
+test('архив изолирован, PDF требует подтверждения и копирует секунды без назначений',async t=>{
+  const {api,origin}=await server(t,{DEMO:'1',DB_PATH:await temp(t)});
+  const list=()=>api('/api/archive').then(response=>response.result.entries);
+  await api('/api/archive',null,'demo-1',403);
+  const archive=await list();
+  assert.deepEqual(archive.map(e=>e.date),['2026-11-22','2026-11-29','2026-12-06']);
+  assert.match(archive[2].sourceDateNote,/2027/);
+  const pdf={date:'2026-12-06',filename:'6 December 2027.pdf',data:Buffer.from('%PDF-1.7\n%%EOF').toString('base64')};
+  await api('/api/archive/document',pdf,null,400);
+  await api('/api/archive/document',{...pdf,confirm:true,data:'bm90IFBERg=='},null,400);
+  await api('/api/archive/document',{...pdf,confirm:true});
+  await api('/api/archive/document',{...pdf,confirm:true},null,409);
+  await api('/api/archive/document',{...pdf,date:'2026-11-22',filename:'22 November 2026.pdf'},null,409);
+  await api('/api/archive/document?date=2026-12-06',null,'demo-1',403);
+  const file=await fetch(origin+'/api/archive/document?date=2026-12-06');
+  assert.equal(file.headers.get('content-type'),'application/pdf');
+  assert.equal(await file.text(),'%PDF-1.7\n%%EOF');
+  const path='/api/weeks/2099-12-06';
+  const {result:{week}}=await api(path+'/create',{archive:'2026-12-06'});
+  assert.equal(week.version,0);
+  assert.ok(week.draft.every(row=>row.people.length===0));
+  assert.equal(week.draft.find(row=>row.id==='pulpit').duration,0.5);
+  assert.equal(week.draft.find(row=>row.id==='camera').parallel,true);
+  assert.deepEqual((await list()).map(entry=>entry.items),archive.map(entry=>entry.items));
+  assert.deepEqual((await api('/api/bootstrap')).result.notifications,[]);
+});
+
+test('длинный командный выпуск содержит полный план в нумерованных частях',async t=>{
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH});
+  const {botStore}=await import('./deliver.mjs');
+  const store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  store.transaction(s=>{
+    const recipient=s.people[0];
+    Object.assign(recipient,{telegram:'12345',telegramVerified:'12345',phoneVerified:recipient.phone});
+    for (let i=0;i<60;i++) s.weeks['2026-12-06'].draft.push({
+      id:'extra-'+i,time:'15:45',duration:1,people:[],name:'Пункт '+i+' '+ 'а'.repeat(90),required:false
+    });
+  });
+  await api(first+'/publish',{ack:true,team:true});
+  const messages=store.read().notifications;
+  assert.ok(messages.length>1);
+  assert.ok(messages.every((row,i)=>row.text.length<4096&&row.text.includes(`версия 1 · ${i+1}/${messages.length}`)));
+  assert.match(messages.map(row=>row.text.split('\n').slice(1).join('\n')).join(''),/Пункт 59/);
 });

@@ -115,3 +115,6 @@ body:has(dialog[open]){overflow:hidden}
 .row-actions{display:flex;flex-wrap:wrap;gap:4px}
 textarea{width:100%;font:inherit;padding:8px;border:1px solid var(--stroke);border-radius:8px;resize:vertical;color:var(--text)}
 @media(max-width:640px){.readiness .stat-row{grid-template-columns:repeat(2,minmax(0,1fr))}.row-actions{display:grid}.row-actions button{max-width:95px;overflow-wrap:anywhere}}
+.archive-warning{background:var(--warning);color:var(--warn);padding:8px 10px;border-radius:8px}
+.archive-timeline{padding-left:22px;margin:0 0 12px}
+.archive-timeline li{padding:5px 0}

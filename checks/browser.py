@@ -1,5 +1,7 @@
 import os
 import subprocess
+import sqlite3
+import json
 import sys
 import re
 from datetime import datetime
@@ -58,21 +60,47 @@ with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
                 expect(desktop.get_by_text('Черновик',exact=True)).to_be_visible()
                 expect(desktop.get_by_role('button',name='Скопировать расписание')).to_be_disabled()
                 expect(desktop.get_by_role('row').filter(has_text='Вынос кафедры')).to_contain_text('0:30')
-                navigate(desktop,'Люди')
-                desktop.get_by_role('button',name='Добавить первого человека').click()
+                navigate(desktop,'Сотрудники')
+                desktop.get_by_role('button',name='Добавить сотрудника').click()
                 desktop.get_by_label('Имя',exact=True).fill('Север Тестовый')
+                desktop.get_by_label('Номер телефона').fill('8 900 000 00 51')
                 desktop.get_by_role('button',name='Сохранить').click()
                 expect(desktop.get_by_text('Север Тестовый',exact=True)).to_be_visible()
                 capture(desktop,'04-people-1440')
-                desktop.get_by_role('button',name='Создать ссылку').click()
-                expect(desktop.get_by_label('Одноразовая ссылка на 24 часа')).to_have_value(re.compile(r'https://t.me/brkcrmbot\?start=.{32}'))
+                expect(desktop.get_by_text('Ждёт входа',exact=False)).to_be_visible()
+                expect(desktop.get_by_text('+79000000051',exact=True)).to_have_count(0)
+                navigate(desktop,'Расписание')
+                desktop.get_by_role('button',name='Архив',exact=True).click()
+                expect(desktop.get_by_text('6 December 2027.pdf',exact=False)).to_be_visible()
+                capture(desktop,'13-archive-1440')
+                dec=desktop.locator('section.card').filter(has_text='06.12.2026')
+                dec.get_by_role('button',name='Открыть расписание').click()
+                expect(desktop.locator('#dialog').get_by_text('Параллельный маркер')).to_be_visible()
+                expect(desktop.locator('#dialog').get_by_text('15:43:00 · 0:30',exact=True)).to_be_visible()
                 desktop.get_by_role('button',name='Готово').click()
-                desktop.get_by_role('button',name='Отозвать ссылку').click()
-                expect(desktop.get_by_role('button',name='Отозвать ссылку')).to_have_count(0)
+                dec.get_by_role('button',name='Создать черновик на основе').click()
+                desktop.get_by_label('Будущее воскресенье').fill('2099-12-06')
+                desktop.locator('#dialog').get_by_role('button',name='Создать черновик',exact=True).click()
+                expect(desktop.get_by_text('Черновик',exact=True)).to_be_visible()
+                desktop.get_by_role('button',name='Добавить пункт').click()
+                desktop.get_by_label('Название',exact=True).fill('Разбор служения')
+                desktop.get_by_role('button',name='Сохранить',exact=True).click()
+                expect(desktop.get_by_role('row').filter(has_text='Разбор служения')).to_be_visible()
                 navigate(desktop,'Календарь')
                 expect(desktop.get_by_label('Сетка месяца')).to_be_visible()
                 expect(desktop.get_by_text('В этом периоде нет событий.')).to_be_visible()
+                mobile.route('https://telegram.org/**',lambda route:route.abort())
+                mobile.goto(url+'/mini')
+                expect(mobile.get_by_role('button',name='Подтвердить номер',exact=True)).to_be_visible()
+                expect(mobile.get_by_role('button',name='Календарь',exact=True)).to_have_count(0)
+                capture(mobile,'15-phone-gate-390')
             else:
+                with sqlite3.connect(env['DB_PATH']) as db:
+                    state=json.loads(db.execute('select body from state where id=1').fetchone()[0])
+                    for person in state['people'][:2]:
+                        person.update(telegram='100'+person['id'][-1],phoneVerified=person['phone'],telegramVerified='100'+person['id'][-1])
+                    db.execute('update state set body=? where id=1',(json.dumps(state),))
+                desktop.reload()
                 expect(desktop.locator('.stat-row').get_by_text('Без ответственного',exact=True)).to_be_visible()
                 capture(desktop,'02-schedule-1440')
                 expect(mobile.get_by_role('heading',name='Закрытие церкви')).to_be_visible()
@@ -81,6 +109,9 @@ with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
                 shell_check(desktop,'1440')
                 shell_check(mobile,'390')
                 desktop.get_by_role('button',name='Опубликовать',exact=True).click()
+                expect(desktop.locator('#dialog')).to_contain_text('допущенных адресатов 2')
+                desktop.get_by_label('Отправить опубликованный план всей допущенной команде').check()
+                capture(desktop,'14-team-release-1440')
                 desktop.locator('#dialog').get_by_role('button',name='Опубликовать с пробелами',exact=True).click()
                 expect(desktop.get_by_text('Версия 1',exact=True)).to_be_visible()
                 bell=desktop.get_by_role('button',name=re.compile('^Уведомления'))
@@ -161,4 +192,4 @@ with tempfile.TemporaryDirectory() as data, sync_playwright() as pw:
         finally:
             proc.terminate()
             proc.wait()
-print('Chromium 1440×900 и 390×844: чистая БД, расписание, люди, приглашения, календарь, Mini App и журнал.')
+print('Chromium 1440×900 и 390×844: сотрудники, подтверждение номера, выпуск команде, архив, календарь и обход.')

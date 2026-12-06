@@ -1,0 +1,307 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Обезличенный справочный набор для предпросмотра; не готовая БД, не публикация.",
+  "publishAutomatically": false,
+  "entries": [
+    {
+      "date": "2026-11-22",
+      "sourceFilename": "22 November 2026.pdf",
+      "sourceDateNote": null,
+      "endLocal": "18:17:30",
+      "items": [
+        {
+          "title": "Технический чек",
+          "startLocal": "13:45:00",
+          "durationSeconds": 900,
+          "kind": "item"
+        },
+        {
+          "title": "Саундчек",
+          "startLocal": "14:00:00",
+          "durationSeconds": 3600,
+          "kind": "item"
+        },
+        {
+          "title": "Приглашение молодёжи на служение",
+          "startLocal": "15:00:00",
+          "durationSeconds": 600,
+          "kind": "item"
+        },
+        {
+          "title": "Открытие служения / молитва",
+          "startLocal": "15:10:00",
+          "durationSeconds": 120,
+          "kind": "item"
+        },
+        {
+          "title": "Прославление",
+          "startLocal": "15:12:00",
+          "durationSeconds": 1800,
+          "kind": "item"
+        },
+        {
+          "title": "Вынос кафедры",
+          "startLocal": "15:42:00",
+          "durationSeconds": 30,
+          "kind": "item"
+        },
+        {
+          "title": "Съёмка проповеди",
+          "startLocal": "15:42:30",
+          "durationSeconds": 0,
+          "kind": "marker_or_parallel"
+        },
+        {
+          "title": "Проповедь",
+          "startLocal": "15:42:30",
+          "durationSeconds": 1800,
+          "kind": "item"
+        },
+        {
+          "title": "Молитва проповедника",
+          "startLocal": "16:12:30",
+          "durationSeconds": 180,
+          "kind": "item"
+        },
+        {
+          "title": "Молитвенные карточки",
+          "startLocal": "16:15:30",
+          "durationSeconds": 120,
+          "kind": "item"
+        },
+        {
+          "title": "Завершение официальной части",
+          "startLocal": "16:17:30",
+          "durationSeconds": 0,
+          "kind": "item"
+        },
+        {
+          "title": "Перерыв",
+          "startLocal": "16:17:30",
+          "durationSeconds": 600,
+          "kind": "item"
+        },
+        {
+          "title": "Игры / общение",
+          "startLocal": "16:27:30",
+          "durationSeconds": 3600,
+          "kind": "item"
+        },
+        {
+          "title": "Уборка",
+          "startLocal": "17:27:30",
+          "durationSeconds": 900,
+          "kind": "item"
+        },
+        {
+          "title": "Ходатайственная молитва",
+          "startLocal": "17:42:30",
+          "durationSeconds": 1500,
+          "kind": "item"
+        },
+        {
+          "title": "Обход и закрытие церкви",
+          "startLocal": "18:07:30",
+          "durationSeconds": 600,
+          "kind": "item"
+        }
+      ]
+    },
+    {
+      "date": "2026-11-29",
+      "sourceFilename": "29 November 2026.pdf",
+      "sourceDateNote": null,
+      "endLocal": "18:10:30",
+      "items": [
+        {
+          "title": "Технический чек",
+          "startLocal": "13:45:00",
+          "durationSeconds": 900,
+          "kind": "item"
+        },
+        {
+          "title": "Саундчек",
+          "startLocal": "14:00:00",
+          "durationSeconds": 3600,
+          "kind": "item"
+        },
+        {
+          "title": "Приглашение молодёжи на служение",
+          "startLocal": "15:00:00",
+          "durationSeconds": 600,
+          "kind": "item"
+        },
+        {
+          "title": "Открытие служения / молитва",
+          "startLocal": "15:10:00",
+          "durationSeconds": 120,
+          "kind": "item"
+        },
+        {
+          "title": "Прославление",
+          "startLocal": "15:12:00",
+          "durationSeconds": 1800,
+          "kind": "item"
+        },
+        {
+          "title": "Вынос кафедры",
+          "startLocal": "15:42:00",
+          "durationSeconds": 30,
+          "kind": "item"
+        },
+        {
+          "title": "Съёмка проповеди",
+          "startLocal": "15:42:30",
+          "durationSeconds": 0,
+          "kind": "marker_or_parallel"
+        },
+        {
+          "title": "Проповедь",
+          "startLocal": "15:42:30",
+          "durationSeconds": 1800,
+          "kind": "item"
+        },
+        {
+          "title": "Молитва проповедника",
+          "startLocal": "16:12:30",
+          "durationSeconds": 300,
+          "kind": "item"
+        },
+        {
+          "title": "Молитвенные карточки",
+          "startLocal": "16:17:30",
+          "durationSeconds": 180,
+          "kind": "item"
+        },
+        {
+          "title": "Завершение официальной части",
+          "startLocal": "16:20:30",
+          "durationSeconds": 0,
+          "kind": "item"
+        },
+        {
+          "title": "Перерыв",
+          "startLocal": "16:20:30",
+          "durationSeconds": 600,
+          "kind": "item"
+        },
+        {
+          "title": "Чаепитие / игры",
+          "startLocal": "16:30:30",
+          "durationSeconds": 3600,
+          "kind": "item"
+        },
+        {
+          "title": "Уборка",
+          "startLocal": "17:30:30",
+          "durationSeconds": 1800,
+          "kind": "item"
+        },
+        {
+          "title": "Обход и закрытие церкви",
+          "startLocal": "18:00:30",
+          "durationSeconds": 600,
+          "kind": "item"
+        }
+      ]
+    },
+    {
+      "date": "2026-12-06",
+      "sourceFilename": "6 December 2027.pdf",
+      "sourceDateNote": "Дата внутри PDF — 6 декабря 2026; в имени файла — 2027. Требует подтверждения администратора перед импортом.",
+      "endLocal": "18:00:30",
+      "items": [
+        {
+          "title": "Технический чек",
+          "startLocal": "13:45:00",
+          "durationSeconds": 900,
+          "kind": "item"
+        },
+        {
+          "title": "Саундчек",
+          "startLocal": "14:00:00",
+          "durationSeconds": 3600,
+          "kind": "item"
+        },
+        {
+          "title": "Приглашение молодёжи на служение",
+          "startLocal": "15:00:00",
+          "durationSeconds": 600,
+          "kind": "item"
+        },
+        {
+          "title": "Открытие служения / молитва",
+          "startLocal": "15:10:00",
+          "durationSeconds": 180,
+          "kind": "item"
+        },
+        {
+          "title": "Прославление",
+          "startLocal": "15:13:00",
+          "durationSeconds": 1800,
+          "kind": "item"
+        },
+        {
+          "title": "Вынос кафедры",
+          "startLocal": "15:43:00",
+          "durationSeconds": 30,
+          "kind": "item"
+        },
+        {
+          "title": "Съёмка проповеди",
+          "startLocal": "15:43:30",
+          "durationSeconds": 0,
+          "kind": "marker_or_parallel"
+        },
+        {
+          "title": "Проповедь",
+          "startLocal": "15:43:30",
+          "durationSeconds": 1800,
+          "kind": "item"
+        },
+        {
+          "title": "Молитва проповедника",
+          "startLocal": "16:13:30",
+          "durationSeconds": 120,
+          "kind": "item"
+        },
+        {
+          "title": "Молитвенные карточки",
+          "startLocal": "16:15:30",
+          "durationSeconds": 120,
+          "kind": "item"
+        },
+        {
+          "title": "Завершение официальной части",
+          "startLocal": "16:17:30",
+          "durationSeconds": 180,
+          "kind": "item"
+        },
+        {
+          "title": "Перерыв",
+          "startLocal": "16:20:30",
+          "durationSeconds": 600,
+          "kind": "item"
+        },
+        {
+          "title": "Чаепитие / игры",
+          "startLocal": "16:30:30",
+          "durationSeconds": 3600,
+          "kind": "item"
+        },
+        {
+          "title": "Уборка",
+          "startLocal": "17:30:30",
+          "durationSeconds": 1200,
+          "kind": "item"
+        },
+        {
+          "title": "Обход и закрытие церкви",
+          "startLocal": "17:50:30",
+          "durationSeconds": 600,
+          "kind": "item"
+        }
+      ]
+    }
+  ]
+}
