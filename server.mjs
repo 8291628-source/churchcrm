@@ -6,6 +6,7 @@ import {dirname} from 'node:path';
 import {scheduleTime,secondsOf,shiftPlan,roleStatus} from './public/schedule.js';
 import {normalizePhone,hasAccess} from './access.mjs';
 import {archiveEntries,archiveDocument,archiveDraft,pdfMaxBytes} from './archive.mjs';
+import {normalizedName,planArchiveImport} from './archive-import.mjs';
 import {sendTargets,telegramLinks,teamDelivery} from './telegram-config.mjs';
 import {issueInvitation} from './bot-state.mjs';
 import {addDays, checklist, eligible, initialState, isOccurrence, occurrences, roles} from './model.mjs';
@@ -29,7 +30,7 @@ db.exec('CREATE TABLE IF NOT EXISTS archive_pdf (date TEXT PRIMARY KEY, hash TEX
 const storedPdf=db.prepare('SELECT content FROM archive_pdf WHERE date=?');
 const existingPdf=db.prepare('SELECT 1 FROM archive_pdf WHERE date=? OR hash=?');
 const savePdf=db.prepare('INSERT INTO archive_pdf VALUES(?,?,?)');
-const archivePdfDates=db.prepare('SELECT date FROM archive_pdf');
+const archivePdfDates=db.prepare('SELECT date, hash FROM archive_pdf');
 const sessions = new Map();
 const demoSignedOut = '00';
 
@@ -124,7 +125,7 @@ function queueTeam(state,week,date) {
 function shareWeek(state,week,date) {
   const formatDate=new Intl.DateTimeFormat('ru',{dateStyle:'long',timeZone:'UTC'});
   const start=week.published.reduce((earliest,row)=>secondsOf(row.time)<secondsOf(earliest)?row.time:earliest,week.published[0].time);
-  const items=week.published.map(row=>{
+  const items=[...week.published].sort((a,b)=>secondsOf(a.time)-secondsOf(b.time)).map(row=>{
     const people=row.people.map(id=>state.people.find(p=>p.id===id)?.groupName||'участник');
     return row.time+' · '+row.name+(people.length?' — '+people.join(', '):'');
   });
@@ -148,8 +149,9 @@ function readWeek(state, date, actor) {
     published:week.published.map(({note,...r})=>{
       const assigned=r.people.includes(actor.person?.id)&&eligible(actor.person,r.id);
       const closing=assigned&&r.id==='close';
-      return {...r,people:r.people.map(id=>({name:state.people.find(p=>p.id===id)?.name || 'Участник',own:id===actor.person?.id})),
-        candidates:assigned?state.people.filter(p=>p.id!==actor.person.id&&!r.people.includes(p.id)&&eligible(p,r.id)).map(({id,name})=>({id,name})):[],
+      return {...r,people:r.people.map(id=>state.people.find(p=>p.id===id)).filter(p=>p?.phone)
+        .map(p=>({name:p.name,own:p.id===actor.person?.id})),
+        candidates:assigned?state.people.filter(p=>p.id!==actor.person.id&&!r.people.includes(p.id)&&eligible(p,r.id)&&(demo?Boolean(p.phone):hasAccess(p))).map(({id,name})=>({id,name})):[],
         needsReplacement:r.people.some(id=>week.responses[r.id]?.[id]==='declined'),
         ownResponse:assigned?week.responses[r.id]?.[actor.person?.id]:undefined,
         offered:r.id!=='close'&&week.offers[r.id]?.includes(actor.person?.id),
@@ -185,10 +187,22 @@ function api(state, actor, method, url, input) {
     }
     return inbox(state);
   }
+  if (path==='/api/archive/import-preview'&&method==='POST') {
+    if (!actor.admin) fail(403,'Только администратор');
+    const hashes=new Map(archivePdfDates.all().map(row=>[row.date,row.hash]));
+    try {return {reports:planArchiveImport(state,input,hashes,{preview:true}).reports};}
+    catch (error) {if (error instanceof TypeError) fail(400,error.message); throw error;}
+  }
   if (path==='/api/archive' || path==='/api/archive/document') {
     if (!actor.admin) fail(403,'Только администратор');
     if (path==='/api/archive' && method==='GET') return {
-      entries:archiveEntries.map(entry=>({...entry,hasDocument:archivePdfDates.all().some(row=>row.date===entry.date)}))
+      entries:archiveEntries.map(entry=>({...entry,hasDocument:archivePdfDates.all().some(row=>row.date===entry.date),
+        items:entry.items.map((row,index)=>{
+          const extra=state.archiveAssignments?.[entry.date]?.[index];
+          return extra?{...row,section:extra.section,note:extra.note,assignments:extra.assignments.map(({personId,...credit})=>({
+            ...credit,name:personId?state.people.find(person=>person.id===personId)?.name||credit.text:credit.text
+          }))}:row;
+        })}))
     };
     const entry=archiveEntries.find(e=>e.date===(method==='GET'?url.searchParams.get('date'):input.date));
     if (!entry || path!=='/api/archive/document') fail(404,'Архивная дата отсутствует');
@@ -209,13 +223,15 @@ function api(state, actor, method, url, input) {
     const from=url.searchParams.get('from'), to=url.searchParams.get('to');
     requireValue(validDate(from)&&validDate(to)&&to>=from&&to<=addDays(from,92),'Выберите период до 93 дней');
     const events=occurrences(state.calendar,from,to);
-    if (actor.admin) return {events,series:state.calendar};
-    return {events:events.filter(e=>e.visible!==false).map(({exceptions,...event})=>event)};
+    const published=Object.entries(state.weeks).filter(([date,week])=>date>=from&&date<=to&&week.version>0).map(([date])=>date);
+    if (actor.admin) return {events,series:state.calendar,published,
+      archived:archiveEntries.map(entry=>entry.date).filter(date=>date>=from&&date<=to)};
+    return {events:events.filter(e=>e.visible!==false).map(({exceptions,...event})=>event),published};
   }
   if (method === 'POST' && ['/api/people','/api/calendar','/api/people/invitation'].includes(path) && !actor.admin) fail(403,'Только администратор');
   if (path === '/api/people/invitation' && method === 'POST') {
     const person=state.people.find(p=>p.id===input.id && p.active);
-    requireValue(person && !person.telegram,'Выберите активного участника без привязки');
+    requireValue(person?.phone && !person.telegram,'Выберите активного участника с номером и без привязки');
     if (input.revoke===true) {
       if (state.invitations) delete state.invitations[person.id];
       return {ok:true};
@@ -227,9 +243,11 @@ function api(state, actor, method, url, input) {
     const name=String(input.name||'').trim().slice(0,100);
     const groupName=String(input.groupName??existing?.groupName??'').trim();
     requireValue(!groupName || /^[\p{L}]{1,32}$/u.test(groupName),'Для группы укажите только имя без фамилии');
-    const phone=normalizePhone(input.phone??existing?.phone??'');
-    requireValue(phone,'Укажите номер с кодом страны');
-    requireValue(!state.people.some(p=>p!==existing&&p.phone===phone),'Этот номер уже есть в списке сотрудников');
+    const rawPhone=String(input.phone??existing?.phone??'').trim();
+    const phone=rawPhone?normalizePhone(rawPhone):'';
+    requireValue(phone!==null,'Укажите номер с кодом страны');
+    requireValue(!phone || !state.people.some(p=>p!==existing&&p.phone===phone),'Этот номер уже есть в списке сотрудников');
+    requireValue(existing || phone || !state.people.some(p=>normalizedName(p.name)===normalizedName(name)),'Карточка с таким именем уже есть. Выберите её в списке.');
     const revoke=input.unlink===true || (existing && existing.phone!==phone);
     const telegram=revoke?'':existing?.telegram||'';
     requireValue(name && (!telegram || /^\d{1,16}$/.test(telegram)), 'Укажите имя и числовой Telegram ID');
@@ -520,7 +538,7 @@ const server=http.createServer(async(req,res)=>{
       return res.end('{"ok":true}');
     }
     if (!['GET','POST'].includes(req.method)) fail(405,'Метод недоступен');
-    const write=req.method==='POST';
+    const write=req.method==='POST'&&url.pathname!=='/api/archive/import-preview';
     if (write) db.exec('BEGIN IMMEDIATE');
     let result;
     try {

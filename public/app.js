@@ -19,8 +19,9 @@ function moveDate(date,days) {
 const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Irkutsk',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 const currentSunday=moveDate(today,(7-new Date(today+'T12:00Z').getUTCDay())%7);
 const linkedWeek=new URLSearchParams(location.search).get('week');
-const requestedWeek=mini&&/^\d{4}-\d{2}-\d{2}$/.test(linkedWeek||'')&&Number.isFinite(Date.parse(linkedWeek))&&new Date(linkedWeek).getUTCDay()===0?linkedWeek:null;
+const requestedWeek=/^\d{4}-\d{2}-\d{2}$/.test(linkedWeek||'')&&Number.isFinite(Date.parse(linkedWeek))&&new Date(linkedWeek).getUTCDay()===0?linkedWeek:null;
 let archiveView=false, archive;
+let historical=new URLSearchParams(location.search).get('source')==='archive';
 let date=requestedWeek||currentSunday, recipientCount=0, month=today.slice(0,7), hasPrevious=false;
 let section='week', category='youth', demoPerson='demo-1', init='', model, week, people, demo=false, toastTimer, repeating={};
 const apiWeek=(action='')=>'/api/weeks/'+date+(action?'/'+action:'');
@@ -52,18 +53,64 @@ function header(title,subtitle,actions='') {
 const pill=(label,type='')=>`<span class="tag ${type}">${label}</span>`;
 const status={pending:['Ждёт ответа',''],confirmed:['Подтверждён','ok'],declined:['Нужна замена','warn']};
 const badge=value=>pill(...(status[value]||['Не назначен','warn']));
+function rememberWeek() {
+  const url=new URL(location.href);
+  url.searchParams.set('week',date);
+  if (!mini&&historical) url.searchParams.set('source','archive');
+  else url.searchParams.delete('source');
+  history.replaceState(null,'',url);
+}
+function pickWeek(value) {
+  date=moveDate(value,(7-new Date(value+'T12:00Z').getUTCDay())%7);
+  historical=false;
+  archiveView=false;
+  stageFilter='';
+  rememberWeek();
+}
 function weekBar(label='') {
   return `<div class="card bar"><div class="actions">
     <button data-go="-7" aria-label="Предыдущая неделя">‹</button><div><div class="week-label">${format(moveDate(date,-6))} – ${format(date)}</div><small>Воскресенье, ${format(date)} · Иркутск</small></div>
     <button data-go="7" aria-label="Следующая неделя">›</button><button data-action="current-week">Текущая неделя</button>
-    <label class="date-picker">Дата <input aria-label="Дата недели" id="week-date" type="date" value="${date}"></label></div>${label}</div>`;
+    <button data-action="week-date" aria-haspopup="dialog">Выбрать дату</button></div>${label}</div>`;
 }
-function dateAndDuration(row) {return `${esc(row.startLocal)} · ${durationText({duration:row.durationSeconds/60})}`;}
+const dateAndDuration=row=>`${displayTime(row.startLocal)} · ${durationText({duration:row.durationSeconds/60})}`;
+const creditTypes={person:'Ответственный',band:'Команда',audioVisual:'Звук / видео'};
+function archiveRows(entry) {
+  return `<ol class="archive-timeline">${entry.items.map(row=>`<li><strong>${dateAndDuration(row)}</strong> · ${esc(row.title)}
+    ${row.kind==='marker_or_parallel'?pill('Параллельный маркер'):''}
+    ${row.assignments?.length?`<div class="archive-credits">${row.assignments.map(credit=>`<small>${creditTypes[credit.function]}: ${credit.detail?esc(credit.detail)+' — ':''}${esc(credit.name)}${credit.kind==='unresolved'?' · уточнить':''}</small>`).join('')}</div>`:' <small>—</small>'}
+    ${row.note?`<small class="row-note">${esc(row.note)}</small>`:''}</li>`).join('')}</ol>`;
+}
+function renderHistoricWeek(entry) {
+  const switcher=week?'<button data-action="current-source">Черновик и публикация</button>':'';
+  main.innerHTML=header('Расписание · '+format(entry.date),'Исторический план из закрытого архива',
+    switcher+'<button data-action="archive">Все архивные планы</button>')+weekBar(pill('Архив'))+
+    `<section class="card stack">${entry.sourceDateNote?`<p class="archive-warning">${esc(entry.sourceDateNote)}</p>`:''}
+      ${entry.hasDocument?`<a href="/api/archive/document?date=${entry.date}" target="_blank" rel="noopener">Оригинал PDF</a>`:''}
+      ${archiveRows(entry)}</section>`;
+}
+async function previewArchiveImport() {
+  modal('Предпросмотр импорта назначений',
+    '<label class="field">Локальный пакет JSON <input type="file" name="package" accept=".json,application/json" required></label><div id="archive-preview" role="status"></div>',
+    async()=>{},'Закрыть');
+  const input=dialog.querySelector('[name="package"]');
+  input.onchange=()=>task(async()=>{
+    const file=input.files[0];
+    if (!file||file.size>256000) throw new Error('Выберите JSON размером до 256 КБ');
+    const {reports}=await request('/api/archive/import-preview',JSON.parse(await file.text()));
+    dialog.querySelector('#archive-preview').innerHTML=reports.map(r=>`<section class="card stack"><h3>${esc(r.date)}</h3>
+      <p>Строк: ${r.rows} · совпало: ${r.matchedRows} · назначений: ${r.matchedAssignments} · новых карточек: ${r.newCards}</p>
+      <p>Без имени: ${r.unnamedRows} · изменений черновика: ${r.filledDraftRows} · уже обработано: ${r.unchangedRows}</p>
+      <p>${r.sourceVerified?'Оригинал проверен':'Оригинал не сверен с этой базой'} · конфликтов: ${r.conflicts.length}</p>
+      ${r.conflicts.map(c=>`<small>Строка ${c.row}: ${esc(c.reason)}</small>`).join('')}</section>`).join('');
+  });
+  dialog.querySelector('form').onsubmit=event=>{event.preventDefault();dialog.close();};
+}
 async function renderArchive() {
   archive=(await request('/api/archive')).entries;
-  main.innerHTML=header('Архив расписаний','Прошлые планы для справки.','<button data-action="live-week">К текущей неделе</button>')+
+  main.innerHTML=header('Архив расписаний','Прошлые планы для справки.','<button data-action="live-week">К текущей неделе</button><button data-action="archive-preview">Предпросмотр импорта</button>')+
     `<div class="stack">${archive.map(entry=>`<section class="card stack"><h2>${esc(entry.date.split('-').reverse().join('.'))}</h2>
-      <p>${esc(entry.sourceFilename)} · ${esc(entry.items[0].startLocal)}–${esc(entry.endLocal)} · Иркутск</p>
+      <p>${esc(entry.sourceFilename)} · ${displayTime(entry.items[0].startLocal)}–${displayTime(entry.endLocal)} · Иркутск</p>
       ${entry.sourceDateNote?`<p class="archive-warning">${esc(entry.sourceDateNote)}</p>`:''}
       <div class="actions"><button data-archive-detail="${entry.date}">Открыть расписание</button>
       <button data-archive-copy="${entry.date}">Создать черновик на основе</button>
@@ -74,16 +121,15 @@ function archiveAction(button) {
   const {archiveDetail,archiveCopy,archiveUpload}=button.dataset;
   const entry=archive.find(e=>e.date===(archiveDetail||archiveCopy||archiveUpload));
   if (archiveDetail) return modal('Расписание · '+entry.date,
-    (entry.sourceDateNote?`<p class="archive-warning">${esc(entry.sourceDateNote)}</p>`:'')+
-    `<ul class="archive-timeline">${entry.items.map(row=>`<li><strong>${dateAndDuration(row)}</strong> · ${esc(row.title)}
-      ${row.kind==='marker_or_parallel'?pill('Параллельный маркер'):''}</li>`).join('')}</ul>`,async()=>{},'Готово');
+    (entry.sourceDateNote?`<p class="archive-warning">${esc(entry.sourceDateNote)}</p>`:'')+archiveRows(entry)+
+    (entry.hasDocument?`<a href="/api/archive/document?date=${entry.date}" target="_blank" rel="noopener">Оригинал PDF</a>`:''),
+    async()=>{},'Готово');
   if (archiveCopy) return modal('Создать черновик на основе '+entry.date,
     field('Будущее воскресенье','archiveDate',currentSunday>today?currentSunday:moveDate(currentSunday,7),'date',`min="${moveDate(today,1)}" required`),
     async form=>{
       const target=form.get('archiveDate');
       await request('/api/weeks/'+encodeURIComponent(target)+'/create',{archive:entry.date});
-      date=target;
-      archiveView=false;
+      pickWeek(target);
     },'Создать черновик');
   return modal('Добавить оригинал PDF',
     `<p>${esc(entry.sourceFilename)} · до 2 МБ</p><label class="field">PDF<input name="pdf" type="file" accept="application/pdf,.pdf" required></label>`+
@@ -103,7 +149,7 @@ function archiveAction(button) {
 function addItem(after) {
   const index=after?week.draft.findIndex(row=>row.id===after):-1;
   const previous=week.draft[index];
-  const next=previous?Math.min(86399,secondsOf(previous.time)+Math.round(previous.duration*60)):15*3600;
+  const next=previous?Math.floor(Math.min(86399,secondsOf(previous.time)+Math.round(previous.duration*60))/60)*60:15*3600;
   editRole(null,{time:formatClock(next,true),position:previous?index+2:week.draft.length+1});
 }
 function getPerson(id){return people.find(p=>p.id===id);}
@@ -131,15 +177,16 @@ function deltaText(seconds) {
   return (seconds>0?'+':'−')+duration;
 }
 const editorViewport=matchMedia('(min-width: 760px)');
-let selectedStage=null, editorWeek=null;
+let selectedStage=null, editorWeek=null, stageFilter='';
 editorViewport.addEventListener('change',()=>{
   if (!mini&&section==='week'&&!archiveView&&week) renderAdminWeek();
 });
 function renderAdminWeek() {
+  const hasArchive=archive?.some(entry=>entry.date===date);
   const actions=week ? '<button data-action="item">Добавить пункт</button><button data-action="shift">Сдвиг времени</button><button class="primary" data-action="publish">Опубликовать</button>'
      : '<button class="primary" data-action="blank">Создать расписание</button><button data-action="create">Из шаблона</button><button data-action="copy" '+(hasPrevious?'':'disabled')+'>Копировать прошлую неделю</button>';
   const changed=week&&JSON.stringify(week.draft)!==JSON.stringify(week.published);
-  main.innerHTML=header('Расписание служения','Назначьте команду и проверьте ответы на воскресенье.',actions+'<button data-action="archive">Архив</button>')+weekBar(
+  main.innerHTML=header('Расписание служения','Назначьте команду и проверьте ответы на воскресенье.',actions+(hasArchive?'<button data-action="historic-source">Архив этой даты</button>':'')+'<button data-action="archive">Архив</button>')+weekBar(
     changed?pill('Черновик'+(week.version?' · опубликована версия '+week.version:'')):week?pill('Версия '+week.version,'ok'):'');
   if (!week) {
     main.innerHTML+=`<section class="card stack"><p>На это воскресенье расписания пока нет.</p>
@@ -147,47 +194,35 @@ function renderAdminWeek() {
     return;
   }
   const groups=Object.fromEntries(Object.keys(readiness).map(key=>[key,week.draft.filter(row=>readinessOf(row)===key)]));
-  const pending=week.draft.flatMap(row=>row.people.filter(id=>!responseAt(row,id)||responseAt(row,id)==='pending')
-    .map(id=>`${esc(getPerson(id)?.name)} · ${esc(row.name)}`));
-  const issues=[...groups.declined,...groups.pending,...groups.empty];
   const actuals=week.actual||{};
-  const closing=week.draft.find(r=>r.id==='close');
-  const closer=closing?.people[0];
-  const checks=week.checks[closer]||{};
-  const stages=[...week.draft].sort((a,b)=>secondsOf(a.time)-secondsOf(b.time));
+  const stages=week.draft.filter(row=>!stageFilter||readinessOf(row)===stageFilter).sort((a,b)=>secondsOf(a.time)-secondsOf(b.time));
   if (editorWeek!==date || !stages.some(r=>r.id===selectedStage)) selectedStage=stages[0]?.id;
   editorWeek=date;
-  main.innerHTML+=`<div class="day-workspace">
+  main.innerHTML+=`<div class="readiness-bar actions" aria-label="Сводка назначений">
+    ${[['confirmed','Подтвердили'],['pending','Ждут ответа'],['declined','Нужна замена'],['empty','Без назначения']].map(([key,title])=>
+      `<button data-stage-filter="${key}" aria-pressed="${stageFilter===key}">${title} <strong>${groups[key].length}</strong></button>`).join('')}
+    ${week.version?'<button data-action="share">Скопировать расписание</button>':''}</div>
+    <div class="day-workspace">
     <section class="card stack"><div class="day-heading"><h2>Лента дня</h2><button type="button" data-action="item">Добавить этап</button></div>
     ${stages.length?`<ol class="day-timeline">${stages.map(r=>{
       const actual=actuals[r.id];
       const names=r.people.map(id=>getPerson(id)?.name).filter(Boolean);
       return `<li><button type="button" class="day-stage" data-role="${esc(r.id)}" aria-pressed="${editorViewport.matches&&r.id===selectedStage}">
-        <time datetime="${esc(r.time)}">${esc(r.time)}</time><span class="day-stage-body"><strong>${esc(r.name)}</strong>
-        <span class="day-person ${names.length?'':'day-open'}">${esc(names.join(', ')||'Нет ответственного')}</span>
+        <time datetime="${esc(r.time)}">${displayTime(r.time)}</time><span class="day-stage-body"><strong>${esc(r.name)}</strong>
+        <span class="day-person ${names.length?'':'day-open'}">${esc(names.join(', ')||(r.required===false?'—':'Нет ответственного'))}</span>
+        ${r.id==='close'?pill('Задача · 5 подпунктов'):''}
         ${r.parallel||r.marker?`<small class="tag">${r.marker?'Маркер':'Параллельно'}</small>`:''}
         <small>${durationText(r)}</small>
         ${actual?.started?`<small>Факт ${esc(actual.started)}${actual.ended?'–'+esc(actual.ended):''}${deviation(actual)?' · '+deltaText(deviation(actual)):''}</small>`:''}</span>
       </button></li>`;
-    }).join('')}</ol>`:'<p>Добавьте первый этап.</p>'}</section>
+    }).join('')}</ol>`:stageFilter?'<p>Этапов с таким статусом нет.</p>':'<p>Добавьте первый этап.</p>'}</section>
     <section class="card stage-editor" id="stage-editor" aria-label="Редактор этапа">${stages.length?'':'<p>Нажмите «Добавить этап», чтобы заполнить расписание.</p>'}</section></div>`;
-  main.innerHTML+=`<section class="card stack readiness"><h2>Готовность к воскресенью</h2><small>Ориентир для сборки · суббота, 20:00–20:30 · Иркутск</small>
-  <div class="stat-row">${['confirmed','pending','empty','declined'].map(key=>`<div class="card stat"><small>${readiness[key][0]}</small><strong>${groups[key].length}</strong></div>`).join('')}</div>
-  ${issues.length?`<details ${issues.length<=5?'open':''}><summary>На что обратить внимание · ${issues.length}</summary>${issues.map(row=>`<div class="item"><span>${esc(row.name)}</span>${pill(...readiness[readinessOf(row)])}</div>`).join('')}</details>`:'<p>Все обязательные роли подтверждены.</p>'}
-  ${pending.length?`<details><summary>Участники без ответа · ${pending.length}</summary>${pending.map(text=>'<div>'+text+'</div>').join('')}</details>`:''}
-  <div class="actions"><button class="primary" data-action="share" ${week.version?'':'disabled'}>Скопировать расписание</button>
-    <small>${week.version?`Копируется опубликованная версия ${week.version}${changed?' · есть правки в черновике':''}`:'Доступно после первой публикации'}</small></div></section>
-  ${closing?`<section class="card closing stack"><div><h2>Закрытие церкви</h2><small>${displayTime(closing.time)} · после уборки</small></div>
-  <div>${closer?esc(getPerson(closer)?.name)+' '+badge(responseAt(closing,closer)||'pending'):badge()}</div>
-  <div class="actions">${closer&&getPerson(closer)?.closing?pill('Допуск к закрытию','ok'):pill('Дежурный с допуском не выбран','warn')}
-    ${week.completed?.[closer]?pill('Обход завершён','ok'):pill('Обход не завершён')}</div>
-  <div><h3>Чек-лист дежурного</h3>${model.checklist.map((text,i)=>`<div>${checks[i]?'✓':'□'} ${text}</div>`).join('')}</div>
-  <button class="primary" data-role="close">Назначить ответственного</button></section>
-  `:''}`;
   if (selectedStage&&editorViewport.matches) editRole(selectedStage);
 }
+
 function modal(title,content,onSubmit,label='Сохранить',sheet=false) {
-  dialog.classList.remove('shift-editor');
+  dialog.setAttribute('aria-label',title);
+  dialog.classList.remove('shift-editor','date-picker-dialog');
   dialog.classList.toggle('stage-sheet',sheet);
   dialog.innerHTML=`<form><h2>${esc(title)}</h2>${content}<div class="actions"><button type="button" data-close>Отмена</button><button class="primary">${label}</button></div></form>`;
   dialog.querySelector('[data-close]').onclick=()=>dialog.close();
@@ -235,16 +270,19 @@ function editRole(id,newStage) {
   const typeField=select('Тип этапа','type',[['normal','Обычный'],['parallel','Параллельный'],['marker','Маркер']],type);
   const repeat=Object.hasOwn(week.touched,id)?(week.touched[id].length?'weekly':'stop'):'once';
   const content=field('Этап','name',role.name,'text','required maxlength="100"')+
-    `<div class="stage-timing">${field('Начало','time',role.time,'time','step="1" required'+locked)}
+    `<div class="stage-timing">${field('Начало','time',displayTime(role.time),'time','step="60" required'+locked)}
       ${field('Минуты','durationMinutes',Math.floor(duration/60),'number','min="0" max="1440" required'+locked)}
       ${field('Секунды','durationSeconds',duration%60,'number','min="0" max="59" required'+locked)}</div>`+
-    check('Нужен ответственный','required',role.required!==false)+
+    check('Точное время','precise',false)+check('Нужен ответственный','required',role.required!==false)+
     `<label class="field">Ответственные<select name="people" ${role.multiple?'multiple size="4"':''}>${role.multiple?'':'<option value="">Не назначен</option>'}${options}</select></label>`+
     field('Заметка','note',role.note,'text','maxlength="200"')+
     `<details class="stage-options"><summary>Дополнительные настройки</summary>
-      ${field('Позиция в расписании','position',adding?newStage.position:position+1,'number',`min="1" max="${week.draft.length+Number(adding)}" required${locked}`)}
       ${select('Повтор','repeat',[['once','Только на эту дату'],['weekly','Каждую неделю'],['stop','Снять постоянное назначение']],repeat)}
       ${locked?`<p>Тип начатого этапа защищён</p><input type="hidden" name="type" value="${type}">`:typeField}</details>`+
+    (role.id==='close'?`<fieldset class="close-summary"><legend>Обход и закрытие</legend>
+      ${published?.people?.length?`<p>Опубликовано: ${esc(getPerson(published.people[0])?.name||'Участник')}</p>`:'<p>Ответственный ещё не опубликован.</p>'}
+      ${model.checklist.map((text,i)=>`<div>${week.checks[published?.people[0]]?.[i]?'✓':'□'} ${esc(text)}</div>`).join('')}
+      ${week.completed?.[published?.people[0]]?`<small>Завершено ${esc(localTime(week.completed[published.people[0]].at))}</small>`:''}</fieldset>`:'')+
     (delivery?`<fieldset><legend>Личные уведомления</legend>${delivery}</fieldset>`:'')+
     `<div class="actions">
       ${!adding?`<button type="button" data-stage-add>Добавить после выбранного</button>`:''}
@@ -255,17 +293,17 @@ function editRole(id,newStage) {
   const save=async form=>{
     const type=form.get('type');
     const duration=type==='marker'?0:Number(form.get('durationMinutes'))*60+Number(form.get('durationSeconds'));
-    const positionInPlan=Number(form.get('position'));
-    const values={name:form.get('name'),time:form.get('time'),type,required:form.has('required'),duration,
+    const timeValue=form.get('time');
+    const exactStart=form.has('precise')?formatClock(secondsOf(timeValue),true):timeValue+':'+String(seconds).padStart(2,'0');
+    const values={name:form.get('name'),time:exactStart,type,required:form.has('required'),duration,
       note:form.get('note'),people:form.getAll('people').filter(Boolean),repeat:form.get('repeat')==='weekly',stopRepeat:form.get('repeat')==='stop'};
     if (adding) {
       const existing=new Set(week.draft.map(row=>row.id));
-      const result=await request(datePath,{...values,position:positionInPlan});
+      const result=await request(datePath,{...values,position:newStage.position});
       selectedStage=result.week.draft.find(row=>!existing.has(row.id))?.id;
     } else {
       const rows=structuredClone(week.draft);
-      rows.splice(position,1);
-      rows.splice(positionInPlan-1,0,{...role,...values,duration:duration/60});
+      rows[position]={...role,...values,duration:duration/60};
       await request(datePath,{rows});
     }
     message('Черновик сохранён');
@@ -276,6 +314,15 @@ function editRole(id,newStage) {
   } else modal(title,content,save,'Сохранить черновик',true);
   const container=inline||dialog;
   const editorForm=container.querySelector('form');
+  let seconds=secondsOf(role.time)%60;
+  editorForm.elements.namedItem('precise').onchange=event=>{
+    const time=editorForm.elements.namedItem('time');
+    if (!time.value) return;
+    if (!event.target.checked) seconds=secondsOf(time.value)%60;
+    const value=displayTime(time.value);
+    time.step=event.target.checked?'1':'60';
+    time.value=event.target.checked?value+':'+String(seconds).padStart(2,'0'):value;
+  };
   editorForm.oninput=()=>{
     editorForm.dataset.dirty='true';
     for (const name of ['durationMinutes','durationSeconds']) {
@@ -388,7 +435,7 @@ function renderMiniWeek() {
   const roles=[...(week?.published||[])].sort((a,b)=>secondsOf(a.time)-secondsOf(b.time));
   const items=roles.filter(r=>!own||r.people.some(p=>p.own));
   if (own&&closeDetail) return renderCloseTask(items.find(r=>r.id==='close'));
-  main.innerHTML=header(own?'Мои задачи':'Лента дня',own?'Ваши опубликованные назначения':'Опубликованное расписание команды')+weekBar(week?.version?pill('Версия '+week.version):'');
+  main.innerHTML=header(own?'Мои задачи':'Лента дня',own?'Ваши опубликованные назначения':'Опубликованное расписание команды')+weekBar(week?.version?pill((date<currentSunday?'Прошлая публикация · ': '')+'Версия '+week.version):'');
   if (!items.length) {
     main.innerHTML+=`<section class="card"><p>${own?'На эту неделю у вас нет назначений.':'Координатор ещё не опубликовал расписание.'}</p></section>`;
     return;
@@ -398,9 +445,10 @@ function renderMiniWeek() {
     const open=!r.people.length||r.needsReplacement;
     const names=r.people.map(p=>esc(p.name)).join(', ');
     return `<li class="card stack mini-stage"><div class="mini-stage-heading">
-      <time datetime="${esc(r.time)}">${esc(r.time)}</time><div><h2>${esc(r.name)}</h2>
-      <small>${durationText(r)}${r.parallel?' · параллельно':r.marker?' · маркер':''}</small></div></div>
-      ${names?`<div>${names}</div>`:r.required!==false?'<small>Нет ответственного</small>':''}
+      <time datetime="${esc(r.time)}">${displayTime(r.time)}</time><div><h2>${esc(r.name)}</h2>
+      ${!own&&r.id==='close'&&!r.checks?'':`<small>${durationText(r)}${r.parallel?' · параллельно':r.marker?' · маркер':''}</small>`}</div></div>
+      ${(!own&&r.id==='close')?'':names?`<div>${names}</div>`:r.required!==false?'<small>Нет ответственного</small>':''}
+      ${!own&&r.id==='close'&&r.checks?'<button data-close-task="open">Открыть задачу закрытия</button>':''}
       ${own&&self?`<div>${badge(r.ownResponse)}</div><div class="actions">
         ${r.ownResponse==='pending'?miniButton(r,'confirmed','Буду','class="primary"')+miniButton(r,'declined','Не смогу'):
           r.ownResponse==='declined'?'<small>Отказ передан координатору</small>':miniButton(r,'declined','Не смогу')+miniButton(r,'late','Задерживаюсь')}
@@ -424,9 +472,9 @@ function renderPeople() {
     (people.length?'<div class="search-bar">'+field('Поиск по имени','people-search','','search')+'</div>':'')+
     `<div class="card">${people.length?people.map(p=>{
       const authorized=p.phone&&p.phoneVerified===p.phone&&p.telegram&&p.telegramVerified===p.telegram;
-      const phone=p.phone?p.phone.slice(0,2)+' ••• ••• •• '+p.phone.slice(-2):'Номер не добавлен';
+      const phone=p.phone?p.phone.slice(0,2)+' ••• ••• •• '+p.phone.slice(-2):'Без телефона';
       return `<div class="item" data-name="${esc(p.name.toLowerCase())}">
-      <div><strong>${esc(p.name)}</strong><br><small>${esc(phone)} · ${p.active?(authorized?'Авторизован':'Ждёт входа'):'Отключён'}${p.deliveryUnavailable?' · Доставка недоступна':''}${p.closing?' · допуск к закрытию':''}</small>
+      <div><strong>${esc(p.name)}</strong><br><small>${esc(phone)} · ${p.active?(authorized?'Авторизован':p.phone?'Ждёт входа':'Telegram не привязан'):'Отключён'}${p.deliveryUnavailable?' · Доставка недоступна':''}${p.closing?' · допуск к закрытию':''}</small>
       <small>${model.roles.filter(r=>p.roles.includes(r.id)).map(r=>esc(r.name)).join(' · ')}</small></div>
       <button data-person="${esc(p.id)}">Изменить</button></div>`;
     }).join(''):'Список пока пуст. Добавьте имя и номер телефона сотрудника.'}</div>`;
@@ -438,7 +486,7 @@ function renderPeople() {
 function editPerson(id) {
   const person=getPerson(id)||{active:true,roles:[]};
   modal(person.name||'Новый сотрудник',field('Имя','name',person.name,'text','required maxlength="100"')+
-    field('Номер телефона','phone',person.phone,'tel','required placeholder="+7 900 000 00 01"')+
+    field('Номер телефона','phone',person.phone,'tel','placeholder="+7 900 000 00 01"')+
     field('Имя для сообщения в группу','groupName',person.groupName,'text','maxlength="32"')+
     check('Активен','active',person.active)+check('Допуск к закрытию','closing',person.closing)+
     (person.telegram?check('Отозвать подтверждение номера','unlink',false):'')+
@@ -447,6 +495,57 @@ function editPerson(id) {
       unlink:form.has('unlink'),active:form.has('active'),closing:form.has('closing'),roles:form.getAll('roles')}));
 }
 let calendar, journalFilter='';
+const monthCaption=new Intl.DateTimeFormat('ru',{month:'long',year:'numeric',timeZone:'UTC'});
+function monthRange(value) {
+  const first=value+'-01';
+  const base=new Date(first+'T12:00Z');
+  const next=new Date(Date.UTC(base.getUTCFullYear(),base.getUTCMonth()+1,1)).toISOString().slice(0,10);
+  return {first,base,last:moveDate(next,-1)};
+}
+function weekDateGrid(value,data) {
+  const {first,base,last}=monthRange(value);
+  const lead=(base.getUTCDay()+6)%7;
+  const length=Number(last.slice(-2));
+  const size=Math.ceil((lead+length)/7)*7;
+  return `<div class="date-grid">${['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map(d=>`<small>${d}</small>`).join('')}
+    ${Array.from({length:size},(_,i)=>{
+      const day=i-lead+1, current=moveDate(first,day-1);
+      const isPublished=data.published.includes(current), isArchive=data.archived?.includes(current);
+      const status=[isArchive?'Архив':'',isPublished?'Опубликовано':''].filter(Boolean).join(', ');
+      if (day<1||day>length) return `<span class="date-outside">${Number(current.slice(-2))}</span>`;
+      return `<button class="date-cell" type="button" data-pick-date="${current}" aria-label="${format(current)}${status?', '+status:''}"
+        aria-pressed="${current===date}" ${current===today?'aria-current="date"':''}
+        ${mini&&!isPublished?'disabled':''}>${day}<span class="date-indicators" aria-hidden="true">
+        ${isArchive?'<i class="date-archive"></i>':''}${isPublished?'<i class="date-published"></i>':''}</span></button>`;
+    }).join('')}</div>
+    <div class="date-legend"><small><i class="date-published"></i> Опубликовано</small>
+    ${mini?'':'<small><i class="date-archive"></i> Архив</small>'}</div>`;
+}
+async function openWeekPicker(value) {
+  const {first,base,last}=monthRange(value);
+  const data=await request('/api/calendar?from='+first+'&to='+last);
+  modal('Выбрать дату',`<div class="week-picker"><div class="date-month">
+    <button type="button" data-picker-month="-1" aria-label="Месяц назад">‹</button>
+    <strong>${monthCaption.format(base)}</strong>
+    <button type="button" data-picker-month="1" aria-label="Месяц вперёд">›</button></div>
+    ${weekDateGrid(value,data)}
+    <button type="button" class="date-today" data-picker-month="today">Сегодня</button></div>`,async()=>{},'Закрыть');
+  dialog.classList.add('date-picker-dialog');
+  dialog.querySelector('form').onsubmit=event=>{event.preventDefault();dialog.close();};
+  dialog.querySelectorAll('[data-picker-month]').forEach(button=>button.onclick=()=>task(async()=>{
+    const shift=button.dataset.pickerMonth;
+    const target=shift==='today'?today.slice(0,7):new Date(Date.UTC(base.getUTCFullYear(),base.getUTCMonth()+Number(shift),1)).toISOString().slice(0,7);
+    await openWeekPicker(target);
+    dialog.querySelector('[data-picker-month="'+shift+'"]')?.focus();
+  }));
+  dialog.querySelectorAll('[data-pick-date]:not(:disabled)').forEach(button=>button.onclick=()=>task(async()=>{
+    pickWeek(button.dataset.pickDate);
+    section='week';
+    dialog.close();
+    await refresh();
+    main.querySelector('[data-action="week-date"]')?.focus();
+  }));
+}
 async function renderCalendar() {
   const first=month+'-01';
   const base=new Date(first+'T12:00Z');
@@ -468,7 +567,7 @@ async function renderCalendar() {
     }).join('')}</section>`;
   main.innerHTML=header('Календарь','Asia/Irkutsk',model.admin?`<button class="primary" data-event="new">${calendar.events.length?'Добавить событие':'Добавить первое событие'}</button>`:'')+
     `<div class="card bar"><div class="actions"><button data-month="-1" aria-label="Месяц назад">‹</button><strong>${title}</strong>
-    <button data-month="1" aria-label="Месяц вперёд">›</button><button data-month="today">Сегодня</button></div>${controls}</div>`+grid+`<div class="card stack calendar-list">
+    <button data-month="1" aria-label="Месяц вперёд">›</button><button data-month="today">Сегодня</button></div>${controls}</div><section class="card schedule-calendar" aria-label="Календарь расписаний">${weekDateGrid(month,calendar)}</section>`+grid+`<div class="card stack calendar-list">
     ${events.length?events.map(e=>{
       const timing=e.mode==='all'?'Весь день':e.mode==='tbd'?'Время уточняется':esc(e.start)+'–'+esc(e.end);
       return `<div class="item"><div><strong>${esc(e.title)}</strong> ${e.visible===false?pill('Скрыто'):''} ${e.cancelled?pill('Отменено','warn'):''}<br><small>${format(e.date)} · ${timing}${e.weekly?' · еженедельно':''}</small>
@@ -570,6 +669,11 @@ async function refresh() {
   const result=await request(apiWeek());
   recipientCount=result.recipientCount||0;
   week=result.week;
+  if (!mini) {
+    archive=(await request('/api/archive')).entries;
+    const entry=archive.find(item=>item.date===date);
+    if (entry&&(historical||!week)) return renderHistoricWeek(entry);
+  }
   repeating=result.repeating||{};
   hasPrevious=result.hasPrevious;
   if (mini) renderMiniWeek(); else renderAdminWeek();
@@ -580,9 +684,7 @@ document.addEventListener('change',event=>{
   if (target.id==='journal-filter') {
     journalFilter=target.value;
     renderJournal();
-  } else if (target.id==='week-date' && target.value) {
-    date=moveDate(target.value,(7-new Date(target.value+'T12:00Z').getUTCDay())%7);
-    task(refresh);
+
   } else if (target.id==='demo-person') {
     demoPerson=target.value;
     task(refresh);
@@ -627,6 +729,7 @@ document.addEventListener('click',event=>{
   const {section:next,go,action,role,category:filter,person,event:id,date:occurrence,mini:operation,id:roleId,active}=button.dataset;
   task(async()=>{
     if (mini&&button.dataset.closeTask) {
+      section='mine';
       openCloseDetail(button.dataset.closeTask==='open');
       return refresh();
     }
@@ -641,17 +744,30 @@ document.addEventListener('click',event=>{
       heading?.focus();
       return;
     }
-    else if (go) date=moveDate(date,Number(go));
-    else if (action==='current-week') date=currentSunday;
+    else if (go) pickWeek(moveDate(date,Number(go)));
+    else if (action==='current-week') pickWeek(currentSunday);
+    else if (action==='week-date') return openWeekPicker(date.slice(0,7));
+    else if (action==='archive-preview') return previewArchiveImport();
+    else if (action==='historic-source'||action==='current-source') {
+      historical=action==='historic-source';
+      rememberWeek();
+    } else if (button.dataset.pickDate) {
+      pickWeek(button.dataset.pickDate);
+      section='week';
+    }
     else if (button.dataset.month) {
       const [y,m]=month.split('-').map(Number);
       month=button.dataset.month==='today'?today.slice(0,7):new Date(Date.UTC(y,m-1+Number(button.dataset.month),1)).toISOString().slice(0,7);
     } else if (action==='archive'||action==='live-week') {
       archiveView=action==='archive';
+      if (!archiveView) pickWeek(currentSunday);
     } else if (button.dataset.archiveDetail || button.dataset.archiveCopy || button.dataset.archiveUpload) {
       return archiveAction(button);
     } else if (action==='item') return addItem();
-    else if (filter) category=filter;
+    else if (button.dataset.stageFilter) {
+      stageFilter=stageFilter===button.dataset.stageFilter?'':button.dataset.stageFilter;
+      return renderAdminWeek();
+    } else if (filter) category=filter;
     else if (action==='share') return shareDialog();
     else if (role) {
       if (main.querySelector('#stage-editor form[data-dirty]')) return message('Сохраните изменения этапа перед переключением');
