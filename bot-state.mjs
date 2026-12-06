@@ -17,15 +17,24 @@ export function acceptUpdate(state, update, now = Date.now()) {
   const message = update.message;
   const id = message?.from?.id;
   if (message?.chat?.type !== 'private' || message.chat.id !== id || !Number.isSafeInteger(id) || id <= 0 || message.from.is_bot) return;
-  const code = message.text?.match(/^\/start(?:@brkcrmbot)? ([\w-]{32})$/i)?.[1];
-  if (!code) return;
-  const hash = digest(code);
-  const person = state.people.find(p => {
-    const invitation = state.invitations?.[p.id];
-    return p.active && !p.telegram && invitation?.expires > now && invitation.hash === hash;
-  });
+  const start = typeof message.text==='string' && message.text.match(/^\/start(?:@brkcrmbot)?(?: (\S+))?$/i);
+  if (!start) return;
   const telegram = String(id);
-  if (!person || state.people.some(p=>p.telegram===telegram)) return;
-  person.telegram = telegram;
-  delete state.invitations[person.id];
+  const existing = state.people.find(p=>p.telegram===telegram);
+  let attached=false;
+  if (!existing && /^[\w-]{32}$/.test(start[1] || '')) {
+    const hash = digest(start[1]);
+    const person = state.people.find(p => {
+      const invitation = state.invitations?.[p.id];
+      return p.active && !p.telegram && invitation?.expires > now && invitation.hash === hash;
+    });
+    if (person) {
+      person.telegram = telegram;
+      delete state.invitations[person.id];
+      attached=true;
+    }
+  }
+  const text=attached?'Аккаунт привязан. Откройте расписание.':existing?.active?'Ваш аккаунт уже привязан.':'Попросите координатора выдать личную ссылку и нажмите Start по приглашению.';
+  bot.replies ||= [];
+  bot.replies.push({id:'start-'+update.update_id,telegram,text,status:'Ожидает отправки'});
 }

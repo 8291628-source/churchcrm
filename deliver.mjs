@@ -32,6 +32,7 @@ export function botStore(path) {
 }
 
 const retrySeconds = data => Math.max(1, Number(data.parameters?.retry_after) || 60);
+const appButton={inline_keyboard:[[{text:'Открыть расписание',web_app:{url:'https://crm.shinebonus.ru/mini'}}]]};
 const stamp = () => new Date().toISOString();
 const conflict = () => Object.assign(new Error('Конфликт Telegram: остановите другой poller или согласуйте переключение с webhook'), {conflict:true});
 
@@ -59,6 +60,11 @@ export async function poll(store, call, timeout = 20) {
 export async function deliver(store, call, {targets} = {}) {
   const item = store.transaction((state,bot) => {
     if ((bot.retryAfter || 0) > Date.now()) return null;
+    const reply=bot.replies?.find(row=>row.status==='Ожидает отправки' && (row.retryAfter || 0)<=Date.now());
+    if (reply) {
+      reply.status='Отправляется';
+      return {...reply,reply:true};
+    }
     for (const row of state.notifications) {
       if (row.type==='Координатору' || row.status!=='Ожидает отправки' || (row.retryAfter || 0)>Date.now()) continue;
       const person = state.people.find(p=>p.id===row.personId && p.active);
@@ -77,7 +83,8 @@ export async function deliver(store, call, {targets} = {}) {
 
   let status='Доставка не подтверждена', retryAfter, success=false;
   try {
-    const result = await call('sendMessage',{chat_id:item.telegram,text:item.type+'\n'+item.date+' · '+item.role});
+    const text=item.reply?item.text:item.type+'\n'+item.date+' · '+item.role+(item.time?' · '+item.time:'');
+    const result = await call('sendMessage',{chat_id:item.telegram,text,reply_markup:appButton});
     if (result.status===200 && result.data.ok===true) {
       status='Принято Telegram';
       success=true;
@@ -91,10 +98,12 @@ export async function deliver(store, call, {targets} = {}) {
     // Telegram may already have accepted the message.
   }
   store.transaction((state,bot) => {
-    const row=state.notifications.find(n=>n.id===item.id);
+    const rows=item.reply?bot.replies:state.notifications;
+    const row=rows.find(n=>n.id===item.id);
     Object.assign(row,{status,retryAfter});
     if (success) bot.lastSuccess=stamp();
     if (retryAfter) bot.retryAfter=retryAfter;
+    if (item.reply && !retryAfter) bot.replies=rows.filter(n=>n!==row);
   });
   return !retryAfter;
 }
@@ -113,7 +122,8 @@ async function run() {
   try {
     store=botStore(path);
     await verifyBot(store,call);
-    store.transaction(state=>{
+    store.transaction((state,bot)=>{
+      bot.replies=bot.replies?.filter(row=>row.status!=='Отправляется') || [];
       for (const row of state.notifications) if (row.status==='Отправляется') row.status='Доставка не подтверждена';
     });
     const targets=sendTargets();
@@ -121,7 +131,7 @@ async function run() {
       let pause=0;
       try {
         pause=await poll(store,call);
-        if (!pause && !stopped && targets.length) await deliver(store,call,{targets});
+        if (!pause && !stopped) await deliver(store,call,{targets});
       } catch(error) {
         if (error.conflict) throw error;
         store.transaction((_,bot)=>{bot.worker='Связь недоступна';});

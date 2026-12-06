@@ -81,3 +81,30 @@ fieldset{border:1px solid var(--stroke);border-radius:10px;display:grid;gap:6px;
 .telegram-summary dt{font-size:13px;color:var(--muted)}
 .item[hidden]{display:none}
 @media(max-width:640px){.month-grid{display:none}.calendar-list{margin-top:0}.schedule td{overflow-wrap:anywhere}.tag{white-space:normal}}
+[hidden]{display:none!important}
+:root{--tg-top:env(safe-area-inset-top,0px);--tg-bottom:env(safe-area-inset-bottom,0px)}
+.top{justify-content:flex-start;background:#fff}
+.brand svg{height:36px;width:auto;display:block}
+#account{margin-left:auto;display:flex;align-items:center;gap:6px}
+.icon-button{position:relative;display:grid;place-items:center;min-width:44px;min-height:44px;padding:4px;font-size:23px;background:#fff}
+.counter{position:absolute;right:1px;top:0;background:var(--accent);color:white;border-radius:20px;font-size:11px;font-weight:700;padding:0 4px;min-width:15px}
+.shell,.mini .shell{display:block;min-height:0}
+#panel[data-kind=menu],.assignment-panel{position:fixed;inset:0 auto 0 0;margin:0;height:100dvh;max-height:100dvh;border-radius:0;width:min(90vw,340px)}
+#panel[data-kind=menu] nav{margin-bottom:20px}
+.assignment-panel{inset:0 0 0 auto;width:min(94vw,480px)}
+#panel[data-kind=inbox],#panel[data-kind=profile]{position:fixed;inset:69px 15px auto auto;margin:0;width:min(95vw,460px)}
+#panel[data-kind=profile]{width:min(95vw,240px)}
+#panel button{min-height:44px}
+#inbox-content .actions{margin-top:12px}
+body:has(dialog[open]){overflow:hidden}
+.personal-changes{margin-bottom:12px}
+.mini .top{padding-top:calc(10px + var(--tg-top))}
+.mini main{padding-bottom:calc(82px + var(--tg-bottom))}
+.mini #nav{position:fixed;inset:auto 0 0;z-index:2;background:#fff;border-top:1px solid var(--stroke);padding:5px 8px calc(5px + var(--tg-bottom));justify-content:center;gap:4px}
+.mini #nav button,.mini main button{min-height:44px}
+@media(max-width:640px){
+  main button,.schedule td button{min-height:44px}
+  .assignment-panel{width:100%;max-width:100%}
+  #panel[data-kind=inbox]{inset:auto 0 0;width:100%;max-width:100%;border-radius:16px 16px 0 0}
+  .mini .actions{align-items:stretch}
+}

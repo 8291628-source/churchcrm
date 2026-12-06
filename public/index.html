@@ -10,6 +10,7 @@
 </head>
 <body>
   <header class="top">
+    <button id="menu-button" class="icon-button" aria-label="Открыть меню" aria-haspopup="dialog" hidden>☰</button>
     <a class="brand" href="/" aria-label="БХО, главная">
       <svg xmlns="http://www.w3.org/2000/svg" width="94" height="48" viewBox="0 0 418 214" aria-hidden="true" focusable="false" fill="#000">
         <rect x="48" y="0" width="20" height="214" rx="1.5"/>
@@ -22,9 +23,10 @@
     <div id="account"></div>
   </header>
   <div class="shell">
-    <aside><nav id="nav" aria-label="Разделы"></nav></aside>
+    <nav id="nav" aria-label="Разделы" hidden></nav>
     <main id="main"><p>Загрузка…</p></main>
   </div>
+  <dialog id="panel" aria-labelledby="panel-title"></dialog>
   <dialog id="dialog"></dialog>
   <div id="toast" role="status" hidden></div>
 </body>
