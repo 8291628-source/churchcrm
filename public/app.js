@@ -21,7 +21,7 @@ const currentSunday=moveDate(today,(7-new Date(today+'T12:00Z').getUTCDay())%7);
 const linkedWeek=new URLSearchParams(location.search).get('week');
 const requestedWeek=mini&&/^\d{4}-\d{2}-\d{2}$/.test(linkedWeek||'')&&Number.isFinite(Date.parse(linkedWeek))&&new Date(linkedWeek).getUTCDay()===0?linkedWeek:null;
 let archiveView=false, archive;
-let date=requestedWeek||currentSunday, recipientCount=0, month=today.slice(0,7), hasPrevious=false, firstWeek=false;
+let date=requestedWeek||currentSunday, recipientCount=0, month=today.slice(0,7), hasPrevious=false;
 let section='week', category='youth', demoPerson='demo-1', init='', model, week, people, demo=false, toastTimer, repeating={};
 const apiWeek=(action='')=>'/api/weeks/'+date+(action?'/'+action:'');
 function message(text) {
@@ -132,17 +132,13 @@ function deltaText(seconds) {
 }
 function renderAdminWeek() {
   const actions=week ? '<button data-action="item">Добавить пункт</button><button data-action="shift">Сдвиг времени</button><button class="primary" data-action="publish">Опубликовать</button>'
-    : '';
+     : '<button class="primary" data-action="blank">Создать расписание</button><button data-action="create">Из шаблона</button><button data-action="copy" '+(hasPrevious?'':'disabled')+'>Копировать прошлую неделю</button>';
   const changed=week&&JSON.stringify(week.draft)!==JSON.stringify(week.published);
   main.innerHTML=header('Расписание служения','Назначьте команду и проверьте ответы на воскресенье.',actions+'<button data-action="archive">Архив</button>')+weekBar(
     changed?pill('Черновик'+(week.version?' · опубликована версия '+week.version:'')):week?pill('Версия '+week.version,'ok'):'');
   if (!week) {
-    main.innerHTML+=`<section class="card stack setup"><h2>${firstWeek?'Подготовьте первое воскресенье':'Подготовьте воскресенье'}</h2>
-      <p>${format(date)} · Иркутск</p><p class="muted">Создать план → Добавить сотрудников → Опубликовать</p>
-      <div class="actions"><button class="primary" data-action="create">Создать черновик из шаблона</button>
-      <button data-action="copy" ${hasPrevious?'':'disabled'}>Копировать прошлую неделю</button></div>
-      <details><summary>Посмотреть состав шаблона</summary>${model.roles.map(r=>`<div>${esc(r.time)} · ${esc(r.name)}</div>`).join('')}</details>
-      ${hasPrevious?'':'<small>Копирование доступно после создания плана на предыдущее воскресенье.</small>'}</section>`;
+    main.innerHTML+=`<section class="card stack"><p>На это воскресенье расписания пока нет.</p>
+      <details><summary>Посмотреть состав шаблона</summary>${model.roles.map(r=>`<div>${esc(r.time)} · ${esc(r.name)}</div>`).join('')}</details></section>`;
     return;
   }
   const groups=Object.fromEntries(Object.keys(readiness).map(key=>[key,week.draft.filter(row=>readinessOf(row)===key)]));
@@ -151,36 +147,79 @@ function renderAdminWeek() {
   const issues=[...groups.declined,...groups.pending,...groups.empty];
   const actuals=week.actual||{};
   const closing=week.draft.find(r=>r.id==='close');
-  const closer=closing.people[0];
+  const closer=closing?.people[0];
   const checks=week.checks[closer]||{};
   function row(r) {
     const candidates=(week.offers[r.id]||[]).map(getPerson).filter(p=>p&&allowed(p,r.id));
     const actual=actuals[r.id];
     const delta=deviation(actual);
     const canMark=r.duration>0&&week.published.some(p=>p.id===r.id);
-    return `<tr><td><small>План</small><br>${displayTime(r.time)}</td><td><strong>${esc(r.name)}</strong><br><small>${durationText(r)}${r.parallel?' · параллельно':''}${r.fixed?' · фиксировано':''}</small>
-      ${r.note?`<small class="row-note">${esc(r.note)}</small>`:''}
-      ${actual?.started?`<small class="row-note">Факт ${esc(actual.started)}${actual.ended?'–'+esc(actual.ended):''} ${delta?' · '+deltaText(delta):''}</small>`:''}</td>
-      <td>${r.people.length?r.people.map(id=>`<div>${esc(getPerson(id)?.name)} ${badge(responseAt(r,id)||'pending')}</div>`).join(''):pill(...readiness[readinessOf(r)])}
+    const options=people.filter(p=>allowed(p,r.id)||r.people.includes(p.id)).map(p=>
+      `<option value="${esc(p.id)}" ${r.people.includes(p.id)?'selected':''}>${esc(p.name)}</option>`).join('');
+    return `<tr data-draft-row="${esc(r.id)}">
+      <td>${field('Время','time',r.time,'time','step="1" required'+(actual?.started?' readonly':''))}</td>
+      <td>${field('Этап','name',r.name,'text','required maxlength="100"')}<small>${durationText(r)}${r.parallel?' · параллельно':''}${r.fixed?' · фиксировано':''}</small>
+      ${actual?.started?`<small class="row-note">Факт ${esc(actual.started)}${actual.ended?'–'+esc(actual.ended):''}</small>`:''}</td>
+      <td><label class="field">Ответственный<select name="people" ${r.multiple&&r.people.length>1?'multiple size="3"':''}><option value="">Не назначен</option>${options}</select></label>
+      ${r.people.map(id=>badge(responseAt(r,id)||'pending')).join('')}
       ${candidates.length?`<small>Отклики: ${candidates.map(p=>esc(p.name)).join(', ')}</small>`:''}</td>
-      <td><div class="row-actions"><button data-role="${r.id}">${r.people.length||r.required===false?'Изменить':'Назначить'}</button>
-      ${canMark?`<button data-actual="${r.id}" data-mark="${actual?.started?'ended':'started'}">${actual?.ended?'Изменить факт':actual?.started?'Закончили':'Начали'}</button>`:''}
-      ${delta>0?`<button data-suggest-shift="${r.id}">Предпросмотр сдвига</button>`:''}</div></td></tr>`;
+      <td>${field('Заметка','note',r.note,'text','maxlength="200"')}</td>
+      <td><div class="row-actions"><button type="button" data-role="${esc(r.id)}">${r.people.length||r.required===false?'Изменить':'Назначить'}</button>
+      ${!actual?.started?`<button type="button" data-remove-draft aria-label="Удалить: ${esc(r.name)}">Удалить</button>`:''}
+      ${canMark?`<button type="button" data-actual="${r.id}" data-mark="${actual?.started?'ended':'started'}">${actual?.ended?'Изменить факт':actual?.started?'Закончили':'Начали'}</button>`:''}
+      ${delta>0?`<button type="button" data-suggest-shift="${r.id}">Предпросмотр сдвига</button>`:''}</div></td></tr>`;
   }
+  main.innerHTML+=`<section class="card schedule"><h2>Расписание недели</h2>
+    <form id="schedule-draft"><table><thead><tr><th>Время</th><th>Этап</th><th>Ответственный</th><th>Заметка</th><th>Действие</th></tr></thead>
+    <tbody>${week.draft.map(row).join('')}</tbody></table>
+    ${week.draft.length?'':'<p>Добавьте первый этап.</p>'}
+    <div class="actions"><button type="button" data-action="item">Добавить строку</button><button class="primary">Сохранить черновик</button></div></form></section>`;
   main.innerHTML+=`<section class="card stack readiness"><h2>Готовность к воскресенью</h2><small>Ориентир для сборки · суббота, 20:00–20:30 · Иркутск</small>
   <div class="stat-row">${['confirmed','pending','empty','declined'].map(key=>`<div class="card stat"><small>${readiness[key][0]}</small><strong>${groups[key].length}</strong></div>`).join('')}</div>
   ${issues.length?`<details ${issues.length<=5?'open':''}><summary>На что обратить внимание · ${issues.length}</summary>${issues.map(row=>`<div class="item"><span>${esc(row.name)}</span>${pill(...readiness[readinessOf(row)])}</div>`).join('')}</details>`:'<p>Все обязательные роли подтверждены.</p>'}
   ${pending.length?`<details><summary>Участники без ответа · ${pending.length}</summary>${pending.map(text=>'<div>'+text+'</div>').join('')}</details>`:''}
   <div class="actions"><button class="primary" data-action="share" ${week.version?'':'disabled'}>Скопировать расписание</button>
     <small>${week.version?`Копируется опубликованная версия ${week.version}${changed?' · есть правки в черновике':''}`:'Доступно после первой публикации'}</small></div></section>
-  <div class="layout"><section class="card closing stack"><div><h2>Закрытие церкви</h2><small>${displayTime(closing.time)} · после уборки</small></div>
+  ${closing?`<section class="card closing stack"><div><h2>Закрытие церкви</h2><small>${displayTime(closing.time)} · после уборки</small></div>
   <div>${closer?esc(getPerson(closer)?.name)+' '+badge(responseAt(closing,closer)||'pending'):badge()}</div>
   <div class="actions">${closer&&getPerson(closer)?.closing?pill('Допуск к закрытию','ok'):pill('Дежурный с допуском не выбран','warn')}
     ${week.completed?.[closer] && responseAt(closing,closer)==='confirmed'?pill('Обход завершён','ok'):pill('Обход не завершён')}</div>
   <div><h3>Чек-лист дежурного</h3>${model.checklist.map((text,i)=>`<div>${checks[i]?'✓':'□'} ${text}</div>`).join('')}</div>
   <button class="primary" data-role="close">Назначить ответственного</button></section>
-  <section class="card schedule"><h2>Назначения</h2><table><thead><tr><th>Время</th><th>Роль</th><th>Ответственный</th><th>Действие</th></tr></thead><tbody>${week.draft.map(row).join('')}</tbody></table></section></div>`;
+  `:''}`;
 }
+async function saveScheduleDraft() {
+  const form=document.querySelector('#schedule-draft');
+  if (!form) return false;
+  if (!form.reportValidity()) throw new Error('Проверьте поля расписания');
+  const originals=new Map(week.draft.map(row=>[row.id,row]));
+  const rows=Array.from(form.querySelectorAll('[data-draft-row]'),element=>{
+    const row=originals.get(element.dataset.draftRow);
+    return {...row,name:element.querySelector('[name="name"]').value.trim(),
+      time:element.querySelector('[name="time"]').value,
+      people:Array.from(element.querySelector('[name="people"]').selectedOptions,option=>option.value).filter(Boolean),
+      note:element.querySelector('[name="note"]').value.trim()};
+  });
+  const comparable=items=>items.map(row=>({...row,time:secondsOf(row.time),note:row.note||''}));
+  if (JSON.stringify(comparable(rows))===JSON.stringify(comparable(week.draft))) return false;
+  await request(apiWeek('draft'),{rows});
+  return true;
+}
+
+main.addEventListener('submit',event=>{
+  if (event.target.id!=='schedule-draft') return;
+  event.preventDefault();
+  const submit=event.submitter;
+  if (submit) submit.disabled=true;
+  task(async()=>{
+    try {
+      await saveScheduleDraft();
+      await refresh();
+      message('Черновик сохранён');
+    } finally { if (submit) submit.disabled=false; }
+  });
+});
+
 function modal(title,content,onSubmit,label='Сохранить',drawer=false) {
   dialog.classList.toggle('assignment-panel',drawer);
   dialog.innerHTML=`<form><h2>${esc(title)}</h2>${content}<div class="actions"><button type="button" data-close>Отмена</button><button class="primary">${label}</button></div></form>`;
@@ -441,7 +480,6 @@ async function refresh() {
   recipientCount=result.recipientCount||0;
   week=result.week;
   repeating=result.repeating||{};
-  firstWeek=result.firstWeek;
   hasPrevious=result.hasPrevious;
   if (mini) renderMiniWeek(); else renderAdminWeek();
 }
@@ -516,16 +554,30 @@ document.addEventListener('click',event=>{
       archiveView=action==='archive';
     } else if (button.dataset.archiveDetail || button.dataset.archiveCopy || button.dataset.archiveUpload) {
       return archiveAction(button);
-    } else if (action==='item') return addItem();
+    } else if (button.hasAttribute('data-remove-draft')) {
+      button.closest('[data-draft-row]').remove();
+      return;
+    } else if (action==='item') {
+      if (await saveScheduleDraft()) await refresh();
+      return addItem();
+    }
     else if (filter) category=filter;
     else if (button.dataset.actual) return actualDialog(button.dataset.actual,button.dataset.mark);
     else if (button.dataset.suggestShift) return shiftDialog(button.dataset.suggestShift);
     else if (action==='share') return shareDialog();
-    else if (role) return editRole(role);
+    else if (role) {
+      if (await saveScheduleDraft()) await refresh();
+      return editRole(role);
+    }
     else if (person) return editPerson(person);
     else if (id) return editEvent(id,occurrence);
-    else if (action==='shift') return shiftDialog();
+    else if (action==='shift') {
+      if (await saveScheduleDraft()) await refresh();
+      return shiftDialog();
+    }
     else if (action==='publish') {
+      if (await saveScheduleDraft()) await refresh();
+      const newVersion=JSON.stringify(week.draft)!==JSON.stringify(week.published);
       const differences=week.draft.filter(row=>{
         const old=week.published.find(r=>r.id===row.id);
         return !old||JSON.stringify(old)!==JSON.stringify(row);
@@ -535,17 +587,17 @@ document.addEventListener('click',event=>{
         return (r.required!==false&&!r.people.length)||r.people.some(id=>old?.time!==r.time||old?.duration!==r.duration||week.responses[r.id]?.[id]!=='confirmed');
       });
       return modal('Публикация недели',
-        (differences.length?`<details><summary>Изменения · ${differences.length}</summary>${differences.map(r=>{
+        (newVersion&&differences.length?`<details><summary>Изменения · ${differences.length}</summary>${differences.map(r=>{
           const old=week.published.find(p=>p.id===r.id);
           const names=ids=>ids.map(id=>getPerson(id)?.name).filter(Boolean).map(esc).join(', ')||'без назначения';
           return `<div>${r.time} · ${esc(r.name)} · ${names(old?.people||[])} → ${names(r.people)}</div>`;
-        }).join('')}</details>`:'<p>План совпадает с опубликованной версией.</p>')+
+        }).join('')}</details>`:newVersion?'<p>Удалённые этапы будут исключены из новой версии.</p>':'<p>План совпадает с опубликованной версией.</p>')+
         (open.length?`<details open><summary>Роли без подтверждения · ${open.length}</summary><p>${open.map(r=>esc(r.name)).join(', ')}</p></details>`:'')+
-        `<p>${format(date)} · версия ${week.version+(differences.length?1:0)} · допущенных адресатов ${recipientCount}</p><small>Режим доставки · ${esc(model.telegramState.mode)}</small>`+
-        check('Отправить опубликованный план всей допущенной команде','team',false),
-        async form=>{await request(apiWeek('publish'),{ack:true,team:form.has('team')});message(differences.length?'План опубликован':'План уже опубликован');},
+        `<p>${format(date)} · версия ${week.version+(newVersion?1:0)} · допущенных адресатов ${recipientCount}</p><small>Режим доставки · ${esc(model.telegramState.mode)}</small>`+
+        (newVersion?check('Отправить опубликованный план всей допущенной команде','team',false):''),
+        async form=>{await request(apiWeek('publish'),{ack:true,team:form.has('team')});message(newVersion?'План опубликован':'План уже опубликован');},
         open.length?'Опубликовать с пробелами':'Подтвердить публикацию');
-    } else if (action==='create'||action==='copy') await request(apiWeek('create'),{copy:action==='copy'});
+    } else if (action==='create'||action==='copy'||action==='blank') await request(apiWeek('create'),{copy:action==='copy',blank:action==='blank'});
     else if (operation==='suggest') {
       const row=week.published.find(r=>r.id===roleId);
       return modal('Предложить замену',`<label class="field">Участник<select name="person">${row.candidates.map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('')}</select></label>`,

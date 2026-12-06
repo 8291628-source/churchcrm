@@ -113,7 +113,7 @@ function queueTeam(state,week,date) {
   }
   for (const p of recipients(state)) {
     for (const [i,part] of parts.entries()) {
-      state.notifications.push({id:randomUUID(),personId:p.id,telegram:p.telegram,team:true,type:title,
+      state.notifications.push({id:randomUUID(),personId:p.id,telegram:p.telegram,team:true,teamPublication:true,type:title,
         date,role:'Версия '+week.version,version:week.version,at:new Date().toISOString(),
         text:title+' · версия '+week.version+(parts.length>1?` · ${i+1}/${parts.length}`:'')+'\n'+part,
         status:teamDelivery()||targets.includes(p.telegram)?'Ожидает отправки':'Тестовый журнал'});
@@ -272,7 +272,7 @@ function api(state, actor, method, url, input) {
       if (input.copy && !previous) fail(400,'Предыдущая неделя отсутствует');
       const archived=archiveEntries.find(e=>e.date===input.archive);
       if (input.archive) requireValue(archived && date>todayIrkutsk(),'Для архива выберите будущее воскресенье');
-      const source=archived?archiveDraft(archived):input.copy ? previous.draft : roles.map(r=>({...r,people:state.repeating[r.id]||[]}));
+      const source=archived?archiveDraft(archived):input.copy ? previous.draft : input.blank===true ? [] : roles.map(r=>({...r,people:state.repeating[r.id]||[]}));
       state.weeks[date]=newWeek(source,state);
       if (archived) state.weeks[date].archiveSource=archived.date;
     }
@@ -311,7 +311,13 @@ function api(state, actor, method, url, input) {
   }
   if (action==='draft') {
     const existing=new Map(week.draft.map(r=>[r.id,r]));
-    requireValue(Array.isArray(input.rows)&&input.rows.length===existing.size&&new Set(input.rows.map(r=>r.id)).size===existing.size,'Некорректный список ролей');
+    requireValue(Array.isArray(input.rows)&&input.rows.length<=existing.size&&new Set(input.rows.map(r=>r.id)).size===input.rows.length,'Некорректный список ролей');
+    const retained=new Set(input.rows.map(row=>row.id));
+    for (const id of existing.keys()) {
+      if (retained.has(id)) continue;
+      requireValue(!week.actual?.[id]?.started,'Начатый этап нельзя удалить');
+      delete week.touched[id];
+    }
     week.draft=input.rows.map((row,index)=>{
       const original=existing.get(row.id);
       const durationSeconds=Math.round(row.duration*60);
@@ -328,7 +334,9 @@ function api(state, actor, method, url, input) {
         else delete week.touched[row.id];
       }
       const note=String(row.note??original.note??'').trim().slice(0,200);
-      const next={...original,time:secondsOf(row.time)===secondsOf(original.time)?original.time:row.time,duration:row.duration,people:row.people};
+      const name=typeof row.name==='string'?row.name.trim().slice(0,100):original.name;
+      requireValue(name,'Укажите название этапа');
+      const next={...original,name,time:secondsOf(row.time)===secondsOf(original.time)?original.time:row.time,duration:row.duration,people:row.people};
       if (note) next.note=note;
       else delete next.note;
       return next;
@@ -339,7 +347,6 @@ function api(state, actor, method, url, input) {
     if (JSON.stringify(week.published)===JSON.stringify(week.draft)) {
       Object.assign(state.repeating,week.touched);
       week.touched={};
-      if (input.team===true && week.version) queueTeam(state,week,date);
       return readWeek(state,date,actor);
     }
     requireValue(week.draft.every(r=>r.people.every(id=>eligible(state.people.find(p=>p.id===id),r.id))),'Проверьте допуски назначенных участников');

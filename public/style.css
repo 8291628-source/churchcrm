@@ -118,3 +118,18 @@ textarea{width:100%;font:inherit;padding:8px;border:1px solid var(--stroke);bord
 .archive-warning{background:var(--warning);color:var(--warn);padding:8px 10px;border-radius:8px}
 .archive-timeline{padding-left:22px;margin:0 0 12px}
 .archive-timeline li{padding:5px 0}
+
+#schedule-draft .field{display:grid;min-width:0;margin:0}
+#schedule-draft input,#schedule-draft select{width:100%;min-width:0}
+#schedule-draft td{vertical-align:top}
+#schedule-draft .actions{margin-top:12px}
+@media(min-width:641px){
+  #schedule-draft td:first-child{width:110px}
+  #schedule-draft td:last-child{width:132px}
+}
+@media(max-width:640px){
+  #schedule-draft tr{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;padding:12px 0}
+  #schedule-draft td{grid-column:auto;grid-row:auto}
+  #schedule-draft td:last-child{grid-column:1/-1}
+  #schedule-draft .row-actions{display:flex;flex-wrap:wrap}
+}

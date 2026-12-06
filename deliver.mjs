@@ -73,13 +73,14 @@ export async function deliver(store, call, {targets,team=false} = {}) {
     }
     for (const row of state.notifications) {
       if (row.type==='Координатору' || row.status!=='Ожидает отправки' || (row.retryAfter || 0)>Date.now()) continue;
+      if (row.team && !row.teamPublication) continue;
+      if (targets && !targets.includes(row.telegram) && !(row.team&&team)) continue;
       const person = state.people.find(p=>p.id===row.personId && p.active);
       if (!hasAccess(person) || person.telegram!==row.telegram) {
         row.status='Личная доставка недоступна';
         row.reason='Доступ отозван или номер не подтверждён';
         continue;
       }
-      if (targets && !targets.includes(row.telegram) && !(row.team&&team)) continue;
       row.status='Отправляется';
       row.claimedAt=stamp();
       return {...row};

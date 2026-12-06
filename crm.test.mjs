@@ -481,15 +481,21 @@ test('выпуск версии всей допущенной команде, д
   await api(first+'/draft',{rows:draft.map(row=>row.id==='sound'?{...row,people:[a.id]}:row)},null,200,admin);
   assert.equal(store.read().notifications.length,0);
   const issue=()=>api(first+'/publish',{ack:true,team:true},null,200,admin);
+  await api(first+'/publish',{ack:true},null,200,admin);
+  const oldCount=store.read().notifications.length;
   await Promise.all([issue(),issue()]);
-  const rows=store.read().notifications;
+  assert.equal(store.read().notifications.length,oldCount);
+  await api(first+'/draft',{rows:draft.map(row=>row.id==='sound'?{...row,time:'13:45:15',people:[a.id]}:row)},null,200,admin);
+  const beforeRelease=store.read().notifications.length;
+  await Promise.all([issue(),issue()]);
+  const rows=store.read().notifications.slice(beforeRelease);
   assert.deepEqual(rows.map(row=>row.personId).sort(),[a.id,b.id].sort());
   assert.equal(rows[0].text,rows[1].text);
   assert.match(rows[0].text,/13:45/);
   assert.doesNotMatch(rows[0].text,/79000000031|Первый сотрудник/);
   const signed=sessionHeaders(token,1002);
   const week=(await api(first,null,null,200,signed)).result.week;
-  assert.equal(week.version,1);
+  assert.equal(week.version,2);
   assert.ok(week.published.every(row=>row.people.every(p=>!p.own)));
   await api('/api/people',{id:b.id,name:b.name,phone:b.phone,active:false},null,200,admin);
   await api(first,null,null,403,signed);
@@ -500,12 +506,19 @@ test('выпуск версии всей допущенной команде, д
   assert.equal(sent.length,1);
   assert.equal(sent[0].chat_id,'1001');
   assert.match(sent[0].reply_markup.inline_keyboard[0][0].web_app.url,/week=2026-12-06/);
-  assert.match(store.read().notifications.find(row=>row.personId===b.id).reason,/отозван/);
+  assert.match(store.read().notifications.find(row=>row.teamPublication&&row.personId===b.id).reason,/отозван/);
   const changedRows=(await api(first,null,null,200,admin)).result.week.draft.map(row=>row.id==='sound'?{...row,time:'13:46',people:[]}:row);
   await api(first+'/draft',{rows:changedRows},null,200,admin);
   await issue();
-  assert.equal(store.read().notifications.length,3);
-  assert.match(store.read().notifications.at(-1).text,/Расписание обновлено · версия 2/);
+  assert.equal(store.read().notifications.length,beforeRelease+3);
+  assert.match(store.read().notifications.at(-1).text,/Расписание обновлено · версия 3/);
+  store.transaction(s=>s.notifications.unshift({
+    id:'legacy-team',team:true,status:'Ожидает отправки',personId:a.id,telegram:'1001',text:'Старое задание'
+  }));
+  await deliver(store,send,{targets:[],team:true});
+  await deliver(store,send,{targets:[],team:true});
+  assert.equal(sent.length,2);
+  assert.equal(store.read().notifications[0].status,'Ожидает отправки');
 });
 
 test('архив изолирован, PDF требует подтверждения и копирует секунды без назначений',async t=>{
