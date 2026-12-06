@@ -3,9 +3,12 @@ import {DatabaseSync} from 'node:sqlite';
 import {createHmac, randomBytes, randomUUID, timingSafeEqual} from 'node:crypto';
 import {mkdirSync, readFileSync} from 'node:fs';
 import {dirname} from 'node:path';
+import {sendTargets} from './telegram-config.mjs';
+import {issueInvitation} from './bot-state.mjs';
 import {addDays, checklist, eligible, initialState, isOccurrence, occurrences, roles} from './model.mjs';
 
 const demo = process.env.DEMO === '1';
+const targets=sendTargets();
 const password = process.env.ADMIN_PASSWORD;
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const dbPath = process.env.DB_PATH || (demo ? 'data/demo.sqlite' : 'data/crm.sqlite');
@@ -47,7 +50,9 @@ function identity(req,state) {
   const sessionId = req.headers.cookie?.match(/(?:^|; )crm_session=([a-f0-9]+)/)?.[1];
   if (req.headers['x-telegram-init']) {
     const id = telegramIdentity(req.headers['x-telegram-init']);
-    return {person:state.people.find(p=>p.active && p.telegram===id)};
+    const person=state.people.find(p=>p.active && p.telegram===id);
+    if (!person) fail(403,'Telegram не привязан. Попросите координатора создать приглашение.');
+    return {person};
   }
   if (demo && req.headers['x-demo-person']) return {person:state.people.find(p=>p.active && p.id===req.headers['x-demo-person'])};
   if (req.headers['x-participant'] === '1') fail(401,'Откройте расписание из Telegram');
@@ -68,11 +73,11 @@ function eventFields(input) {
 function notify(state,personId,type,date,role) {
   const person=state.people.find(p=>p.id===personId);
   state.notifications.push({id:randomUUID(),personId,type,date,role,telegram:person?.telegram||'',at:new Date().toISOString(),
-    status: !person?.telegram && type !== 'Координатору' ? 'Личная доставка недоступна' : demo ? 'Тестовый журнал' : 'Ожидает отправки'});
+    status: !person?.telegram && type !== 'Координатору' ? 'Личная доставка недоступна' : !targets.includes(person?.telegram) ? 'Тестовый журнал' : 'Ожидает отправки'});
 }
 function readWeek(state, date, actor) {
   const week = state.weeks[date];
-  if (actor.admin) return {week:week || null,template:roles,repeating:state.repeating,people:state.people};
+  if (actor.admin) return {week:week || null,template:roles,repeating:state.repeating,people:state.people,hasPrevious:!!state.weeks[addDays(date,-7)],firstWeek:Object.keys(state.weeks).length===0};
   return {week:week ? {
     version:week.version, changes:week.changes.filter(change=>change.role!=='close'||eligible(actor.person,'close')),
     published:week.published.filter(r=>r.id!=='close'||eligible(actor.person,'close')).map(r=>({
@@ -91,7 +96,11 @@ function api(state, actor, method, url, input) {
   if (path === '/api/bootstrap' && method === 'GET') return {
     demo,admin:!!actor.admin,person:actor.person?.name || null,checklist,roles:roles.map(({id,name})=>({id,name})),
     demoPeople:demo?state.people.filter(p=>p.active).map(({id,name})=>({id,name})):[],
-    ...(actor.admin?{people:state.people,notifications:state.notifications.slice(-100).reverse().map(({telegram,...entry})=>entry)}:{}),
+    ...(actor.admin?{people:state.people.map(p=>({...p,invitationExpires:state.invitations?.[p.id]?.expires||null})),telegramState:{
+      worker:state.bot?.worker==='Работает' && Date.now()-Date.parse(state.bot.lastSuccess)>120000?'Нет связи с процессом':state.bot?.worker||'Остановлен',
+      mode:targets.length?(process.env.TELEGRAM_PILOT_CHAT_ID?'Адресный пилот':'По списку получателей'):'Тестовый журнал',
+      linked:state.people.filter(p=>p.active&&p.telegram).length,lastSuccess:state.bot?.lastSuccess||null
+    },notifications:state.notifications.slice(-100).reverse().map(({telegram,...entry})=>entry)}:{}),
   };
   if (path === '/api/calendar' && method === 'GET') {
     const from=url.searchParams.get('from'), to=url.searchParams.get('to');
@@ -100,15 +109,26 @@ function api(state, actor, method, url, input) {
     if (actor.admin) return {events,series:state.calendar};
     return {events:events.filter(e=>e.visible!==false).map(({exceptions,...event})=>event)};
   }
-  if (method === 'POST' && ['/api/people','/api/calendar'].includes(path) && !actor.admin) fail(403,'Только администратор');
+  if (method === 'POST' && ['/api/people','/api/calendar','/api/people/invitation'].includes(path) && !actor.admin) fail(403,'Только администратор');
+  if (path === '/api/people/invitation' && method === 'POST') {
+    const person=state.people.find(p=>p.id===input.id && p.active);
+    requireValue(person && !person.telegram,'Выберите активного участника без привязки');
+    if (input.revoke===true) {
+      if (state.invitations) delete state.invitations[person.id];
+      return {ok:true};
+    }
+    return issueInvitation(state,person);
+  }
   if (path === '/api/people' && method === 'POST') {
-    const name=String(input.name||'').trim().slice(0,100), telegram=String(input.telegram||'').trim();
-    requireValue(name && (!telegram || /^\d{1,16}$/.test(telegram)), 'Укажите имя и числовой Telegram ID');
     const existing=state.people.find(p=>p.id===input.id);
+    const name=String(input.name||'').trim().slice(0,100);
+    const telegram=String(input.telegram??existing?.telegram??'').trim();
+    requireValue(name && (!telegram || /^\d{1,16}$/.test(telegram)), 'Укажите имя и числовой Telegram ID');
     requireValue(!telegram || !state.people.some(p=>p!==existing&&p.telegram===telegram),'Telegram ID уже привязан');
-    const person={id:existing?.id || randomUUID(),name,telegram,active:input.active===true,closing:input.closing===true,
+    const person={id:existing?.id || randomUUID(),name,telegram,active:input.active!==false,closing:input.closing===true,
       roles:roles.filter(r=>input.roles?.includes(r.id)).map(r=>r.id)};
     if (existing) Object.assign(existing,person); else state.people.push(person);
+    if ((telegram || !person.active) && state.invitations) delete state.invitations[person.id];
     return person;
   }
   if (path === '/api/calendar' && method === 'POST') {
@@ -249,7 +269,7 @@ async function body(req) {
   } catch {}
   fail(400,'Некорректный JSON');
 }
-const staticFiles={'/':'index.html','/mini':'index.html','/app.js':'app.js','/style.css':'style.css'};
+const staticFiles={'/':'index.html','/mini':'index.html','/mini/':'index.html','/app.js':'app.js','/style.css':'style.css'};
 const mime={html:'text/html',js:'text/javascript',css:'text/css'};
 const attempts=new Map();
 const server=http.createServer(async(req,res)=>{

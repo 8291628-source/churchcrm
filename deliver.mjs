@@ -1,80 +1,148 @@
 import {DatabaseSync} from 'node:sqlite';
-import {existsSync} from 'node:fs';
+import {existsSync, closeSync, openSync, unlinkSync} from 'node:fs';
+import {setTimeout as delay} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
+import {resolve} from 'node:path';
+import {telegramTransport} from './telegram-transport.mjs';
+import {sendTargets} from './telegram-config.mjs';
+import {acceptUpdate} from './bot-state.mjs';
 
-const token = process.env.TELEGRAM_BOT_TOKEN;
-const path = process.env.DB_PATH || 'data/crm.sqlite';
-if (process.env.DEMO === '1' || process.env.TELEGRAM_SEND_ENABLED !== '1' || !token || !existsSync(path)) {
-  throw new Error('Для отправки нужны рабочая БД, TELEGRAM_BOT_TOKEN и явное включение TELEGRAM_SEND_ENABLED');
+export function botStore(path) {
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA busy_timeout=5000');
+  const read = db.prepare('SELECT body FROM state WHERE id=1');
+  const write = db.prepare('UPDATE state SET body=? WHERE id=1');
+  return {
+    read:()=>JSON.parse(read.get().body),
+    transaction(change) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const state = this.read();
+        const result = change(state, state.bot ||= {});
+        write.run(JSON.stringify(state));
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    close:()=>db.close()
+  };
 }
-const db = new DatabaseSync(path);
-db.exec('PRAGMA busy_timeout=5000');
-const read = db.prepare('SELECT body FROM state WHERE id=1');
-const write = db.prepare('UPDATE state SET body=? WHERE id=1');
 
-function transaction(change) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const state = JSON.parse(read.get().body);
-    const result = change(state);
-    write.run(JSON.stringify(state));
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
+const retrySeconds = data => Math.max(1, Number(data.parameters?.retry_after) || 60);
+const stamp = () => new Date().toISOString();
+const conflict = () => Object.assign(new Error('Конфликт Telegram: остановите другой poller или согласуйте переключение с webhook'), {conflict:true});
+
+export async function verifyBot(store, call) {
+  const response=await call('getMe',{});
+  if (!response.data.ok || response.data.result?.username?.toLowerCase()!=='brkcrmbot') {
+    throw new Error('getMe не подтвердил @brkcrmbot');
   }
+  store.transaction((_,bot)=>{bot.lastSuccess=stamp();bot.worker='Подключается';});
 }
-function claim() {
-  return transaction(state => {
-    for (const item of state.notifications) {
-      if (item.type === 'Координатору' || item.status !== 'Ожидает отправки' || (item.retryAfter || 0) > Date.now()) continue;
-      const person = state.people.find(p => p.id === item.personId && p.active);
-      if (!person?.telegram || person.telegram !== item.telegram) {
-        item.status = 'Личная доставка недоступна';
+
+export async function poll(store, call, timeout = 20) {
+  const response = await call('getUpdates',{offset:store.read().bot?.offset || 0, timeout, allowed_updates:['message']});
+  if (response.status===409) throw conflict();
+  if (response.status===429) return retrySeconds(response.data)*1000;
+  if (!response.data.ok || !Array.isArray(response.data.result)) throw new Error('Ошибка getUpdates');
+  store.transaction((state,bot) => {
+    for (const update of [...response.data.result].sort((a,b)=>a.update_id-b.update_id)) acceptUpdate(state,update);
+    bot.lastSuccess=stamp();
+    bot.worker='Работает';
+  });
+  return 0;
+}
+
+export async function deliver(store, call, {targets} = {}) {
+  const item = store.transaction((state,bot) => {
+    if ((bot.retryAfter || 0) > Date.now()) return null;
+    for (const row of state.notifications) {
+      if (row.type==='Координатору' || row.status!=='Ожидает отправки' || (row.retryAfter || 0)>Date.now()) continue;
+      const person = state.people.find(p=>p.id===row.personId && p.active);
+      if (!person?.telegram || person.telegram!==row.telegram) {
+        row.status='Личная доставка недоступна';
         continue;
       }
-      item.status = 'Отправляется';
-      item.claimedAt = new Date().toISOString();
-      return {...item};
+      if (targets && !targets.includes(row.telegram)) continue;
+      row.status='Отправляется';
+      row.claimedAt=stamp();
+      return {...row};
     }
     return null;
   });
-}
-async function send(item) {
+  if (!item) return false;
+
+  let status='Доставка не подтверждена', retryAfter, success=false;
   try {
-    const response = await fetch('https://api.telegram.org/bot'+token+'/sendMessage', {
-      method:'POST', redirect:'error', headers:{'content-type':'application/json'},
-      body:JSON.stringify({chat_id:item.telegram,text:item.type+'\n'+item.date+' · '+item.role}),
-      signal:AbortSignal.timeout(10000)
-    });
-    const result = await response.json();
-    if (response.ok && result.ok === true) return {status:'Доставлено'};
-    if ([400,403].includes(response.status)) return {status:'Личная доставка недоступна'};
-    if (response.status === 401) return {status:'Ошибка авторизации бота'};
-    if (response.status === 429) return {
-      status:'Ожидает отправки',
-      retryAfter:Date.now()+1000*Math.max(1,Number(result.parameters?.retry_after)||60)
-    };
+    const result = await call('sendMessage',{chat_id:item.telegram,text:item.type+'\n'+item.date+' · '+item.role});
+    if (result.status===200 && result.data.ok===true) {
+      status='Принято Telegram';
+      success=true;
+    } else if ([400,403].includes(result.status)) status='Личная доставка недоступна';
+    else if (result.status===401) status='Ошибка авторизации бота';
+    else if (result.status===429) {
+      status='Ожидает отправки';
+      retryAfter=Date.now()+1000*retrySeconds(result.data);
+    }
   } catch {
-    // A timed-out request may have been accepted by Telegram.
+    // Telegram may already have accepted the message.
   }
-  return {status:'Доставка не подтверждена'};
+  store.transaction((state,bot) => {
+    const row=state.notifications.find(n=>n.id===item.id);
+    Object.assign(row,{status,retryAfter});
+    if (success) bot.lastSuccess=stamp();
+    if (retryAfter) bot.retryAfter=retryAfter;
+  });
+  return !retryAfter;
 }
 
-try {
-  let processed = 0;
-  while (processed<100) {
-    const item = claim();
-    if (!item) break;
-    processed++;
-    const outcome = await send(item);
-    transaction(state=>{
-      const stored = state.notifications.find(n=>n.id===item.id);
-      if (stored?.status==='Отправляется') Object.assign(stored,outcome);
-    });
-    if (outcome.retryAfter || outcome.status==='Ошибка авторизации бота') break;
+async function run() {
+  const path = resolve(process.env.DB_PATH || 'data/crm.sqlite');
+  if (process.env.DEMO==='1' || process.env.TELEGRAM_POLLER_ENABLED!=='1' || !existsSync(path)) {
+    throw new Error('Для poller нужны рабочая БД и TELEGRAM_POLLER_ENABLED=1');
   }
-  console.log('Обработано уведомлений: '+processed);
-} finally {
-  db.close();
+  const call = telegramTransport(process.env.TELEGRAM_BOT_TOKEN, Number(process.env.TELEGRAM_FORWARD_PORT));
+  const lock=path+'.telegram.lock';
+  const descriptor=openSync(lock,'wx',0o600);
+  closeSync(descriptor);
+  let store, stopped=false;
+  for (const signal of ['SIGINT','SIGTERM']) process.on(signal,()=>{stopped=true;});
+  try {
+    store=botStore(path);
+    await verifyBot(store,call);
+    store.transaction(state=>{
+      for (const row of state.notifications) if (row.status==='Отправляется') row.status='Доставка не подтверждена';
+    });
+    const targets=sendTargets();
+    while (!stopped) {
+      let pause=0;
+      try {
+        pause=await poll(store,call);
+        if (!pause && !stopped && targets.length) await deliver(store,call,{targets});
+      } catch(error) {
+        if (error.conflict) throw error;
+        store.transaction((_,bot)=>{bot.worker='Связь недоступна';});
+        pause=5000;
+      }
+      const resume=Date.now()+pause;
+      while (!stopped && Date.now()<resume) await delay(Math.min(resume-Date.now(),1000));
+    }
+    store.transaction((_,bot)=>{bot.worker='Остановлен';});
+  } catch(error) {
+    store?.transaction((_,bot)=>{bot.worker=error.conflict?'Конфликт webhook / poller':'Ошибка запуска';});
+    throw error;
+  } finally {
+    store?.close();
+    unlinkSync(lock);
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
+  run().catch(error=>{
+    console.error(error.conflict ? error.message : 'Процесс Telegram остановлен. Проверьте форвард, конфигурацию и блокировку.');
+    process.exitCode=1;
+  });
 }
