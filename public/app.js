@@ -130,6 +130,11 @@ function deltaText(seconds) {
   const abs=Math.abs(seconds), duration=durationText({duration:abs/60});
   return (seconds>0?'+':'−')+duration;
 }
+const editorViewport=matchMedia('(min-width: 760px)');
+let selectedStage=null, editorWeek=null;
+editorViewport.addEventListener('change',()=>{
+  if (!mini&&section==='week'&&!archiveView&&week) renderAdminWeek();
+});
 function renderAdminWeek() {
   const actions=week ? '<button data-action="item">Добавить пункт</button><button data-action="shift">Сдвиг времени</button><button class="primary" data-action="publish">Опубликовать</button>'
      : '<button class="primary" data-action="blank">Создать расписание</button><button data-action="create">Из шаблона</button><button data-action="copy" '+(hasPrevious?'':'disabled')+'>Копировать прошлую неделю</button>';
@@ -149,31 +154,22 @@ function renderAdminWeek() {
   const closing=week.draft.find(r=>r.id==='close');
   const closer=closing?.people[0];
   const checks=week.checks[closer]||{};
-  function row(r) {
-    const candidates=(week.offers[r.id]||[]).map(getPerson).filter(p=>p&&allowed(p,r.id));
-    const actual=actuals[r.id];
-    const delta=deviation(actual);
-    const canMark=r.duration>0&&week.published.some(p=>p.id===r.id);
-    const options=people.filter(p=>allowed(p,r.id)||r.people.includes(p.id)).map(p=>
-      `<option value="${esc(p.id)}" ${r.people.includes(p.id)?'selected':''}>${esc(p.name)}</option>`).join('');
-    return `<tr data-draft-row="${esc(r.id)}">
-      <td>${field('Время','time',r.time,'time','step="1" required'+(actual?.started?' readonly':''))}</td>
-      <td>${field('Этап','name',r.name,'text','required maxlength="100"')}<small>${durationText(r)}${r.parallel?' · параллельно':''}${r.fixed?' · фиксировано':''}</small>
-      ${actual?.started?`<small class="row-note">Факт ${esc(actual.started)}${actual.ended?'–'+esc(actual.ended):''}</small>`:''}</td>
-      <td><label class="field">Ответственный<select name="people" ${r.multiple&&r.people.length>1?'multiple size="3"':''}><option value="">Не назначен</option>${options}</select></label>
-      ${r.people.map(id=>badge(responseAt(r,id)||'pending')).join('')}
-      ${candidates.length?`<small>Отклики: ${candidates.map(p=>esc(p.name)).join(', ')}</small>`:''}</td>
-      <td>${field('Заметка','note',r.note,'text','maxlength="200"')}</td>
-      <td><div class="row-actions"><button type="button" data-role="${esc(r.id)}">${r.people.length||r.required===false?'Изменить':'Назначить'}</button>
-      ${!actual?.started?`<button type="button" data-remove-draft aria-label="Удалить: ${esc(r.name)}">Удалить</button>`:''}
-      ${canMark?`<button type="button" data-actual="${r.id}" data-mark="${actual?.started?'ended':'started'}">${actual?.ended?'Изменить факт':actual?.started?'Закончили':'Начали'}</button>`:''}
-      ${delta>0?`<button type="button" data-suggest-shift="${r.id}">Предпросмотр сдвига</button>`:''}</div></td></tr>`;
-  }
-  main.innerHTML+=`<section class="card schedule"><h2>Расписание недели</h2>
-    <form id="schedule-draft"><table><thead><tr><th>Время</th><th>Этап</th><th>Ответственный</th><th>Заметка</th><th>Действие</th></tr></thead>
-    <tbody>${week.draft.map(row).join('')}</tbody></table>
-    ${week.draft.length?'':'<p>Добавьте первый этап.</p>'}
-    <div class="actions"><button type="button" data-action="item">Добавить строку</button><button class="primary">Сохранить черновик</button></div></form></section>`;
+  const stages=[...week.draft].sort((a,b)=>secondsOf(a.time)-secondsOf(b.time));
+  if (editorWeek!==date || !stages.some(r=>r.id===selectedStage)) selectedStage=stages[0]?.id;
+  editorWeek=date;
+  main.innerHTML+=`<div class="day-workspace">
+    <section class="card stack"><div class="day-heading"><h2>Лента дня</h2><button type="button" data-action="item">Добавить этап</button></div>
+    ${stages.length?`<ol class="day-timeline">${stages.map(r=>{
+      const actual=actuals[r.id];
+      const names=r.people.map(id=>getPerson(id)?.name).filter(Boolean);
+      return `<li><button type="button" class="day-stage" data-role="${esc(r.id)}" aria-pressed="${editorViewport.matches&&r.id===selectedStage}">
+        <time datetime="${esc(r.time)}">${esc(r.time)}</time><span class="day-stage-body"><strong>${esc(r.name)}</strong>
+        <span class="day-person ${names.length?'':'day-open'}">${esc(names.join(', ')||'Нет ответственного')}</span>
+        ${r.parallel?`<small class="tag">Параллельно</small>`:''}
+        ${actual?.started?`<small>Факт ${esc(actual.started)}${actual.ended?'–'+esc(actual.ended):''}</small>`:''}</span>
+      </button></li>`;
+    }).join('')}</ol>`:'<p>Добавьте первый этап.</p>'}</section>
+    ${stages.length?`<section class="card stage-editor" id="stage-editor" aria-label="Редактор этапа"></section>`:''}</div>`;
   main.innerHTML+=`<section class="card stack readiness"><h2>Готовность к воскресенью</h2><small>Ориентир для сборки · суббота, 20:00–20:30 · Иркутск</small>
   <div class="stat-row">${['confirmed','pending','empty','declined'].map(key=>`<div class="card stat"><small>${readiness[key][0]}</small><strong>${groups[key].length}</strong></div>`).join('')}</div>
   ${issues.length?`<details ${issues.length<=5?'open':''}><summary>На что обратить внимание · ${issues.length}</summary>${issues.map(row=>`<div class="item"><span>${esc(row.name)}</span>${pill(...readiness[readinessOf(row)])}</div>`).join('')}</details>`:'<p>Все обязательные роли подтверждены.</p>'}
@@ -187,44 +183,17 @@ function renderAdminWeek() {
   <div><h3>Чек-лист дежурного</h3>${model.checklist.map((text,i)=>`<div>${checks[i]?'✓':'□'} ${text}</div>`).join('')}</div>
   <button class="primary" data-role="close">Назначить ответственного</button></section>
   `:''}`;
+  if (selectedStage&&editorViewport.matches) editRole(selectedStage);
 }
-async function saveScheduleDraft() {
-  const form=document.querySelector('#schedule-draft');
-  if (!form) return false;
-  if (!form.reportValidity()) throw new Error('Проверьте поля расписания');
-  const originals=new Map(week.draft.map(row=>[row.id,row]));
-  const rows=Array.from(form.querySelectorAll('[data-draft-row]'),element=>{
-    const row=originals.get(element.dataset.draftRow);
-    return {...row,name:element.querySelector('[name="name"]').value.trim(),
-      time:element.querySelector('[name="time"]').value,
-      people:Array.from(element.querySelector('[name="people"]').selectedOptions,option=>option.value).filter(Boolean),
-      note:element.querySelector('[name="note"]').value.trim()};
-  });
-  const comparable=items=>items.map(row=>({...row,time:secondsOf(row.time),note:row.note||''}));
-  if (JSON.stringify(comparable(rows))===JSON.stringify(comparable(week.draft))) return false;
-  await request(apiWeek('draft'),{rows});
-  return true;
-}
-
-main.addEventListener('submit',event=>{
-  if (event.target.id!=='schedule-draft') return;
-  event.preventDefault();
-  const submit=event.submitter;
-  if (submit) submit.disabled=true;
-  task(async()=>{
-    try {
-      await saveScheduleDraft();
-      await refresh();
-      message('Черновик сохранён');
-    } finally { if (submit) submit.disabled=false; }
-  });
-});
-
-function modal(title,content,onSubmit,label='Сохранить',drawer=false) {
-  dialog.classList.toggle('assignment-panel',drawer);
+function modal(title,content,onSubmit,label='Сохранить',sheet=false) {
+  dialog.classList.toggle('stage-sheet',sheet);
   dialog.innerHTML=`<form><h2>${esc(title)}</h2>${content}<div class="actions"><button type="button" data-close>Отмена</button><button class="primary">${label}</button></div></form>`;
   dialog.querySelector('[data-close]').onclick=()=>dialog.close();
-  dialog.querySelector('form').onsubmit=event=>{
+  bindEditor(dialog,onSubmit);
+  if (!dialog.open) dialog.showModal();
+}
+function bindEditor(container,onSubmit) {
+  container.querySelector('form').onsubmit=event=>{
     event.preventDefault();
     const form=new FormData(event.currentTarget);
     const submit=event.submitter;
@@ -232,17 +201,23 @@ function modal(title,content,onSubmit,label='Сохранить',drawer=false) {
     task(async()=>{
       try {
         await onSubmit(form);
-        dialog.close();
+        if (container===dialog) dialog.close();
         await refresh();
       } finally { if (submit) submit.disabled=false; }
     });
   };
-  if (!dialog.open) dialog.showModal();
 }
 const field=(label,name,value='',type='text',extra='')=>`<label class="field">${label}<input type="${type}" name="${name}" value="${esc(value)}" ${extra}></label>`;
 const check=(label,name,checked,value='1')=>`<label><input type="checkbox" name="${name}" value="${esc(value)}" ${checked?'checked':''}> ${esc(label)}</label>`;
 function editRole(id) {
   const role=week.draft.find(r=>r.id===id);
+  if (!role) return;
+  selectedStage=id;
+  const actual=week.actual?.[id];
+  const locked=actual?.started?' readonly':'';
+  const datePath=apiWeek('draft');
+  const inline=editorViewport.matches&&main.querySelector('#stage-editor');
+  main.querySelectorAll('.day-stage').forEach(button=>button.setAttribute('aria-pressed',String(Boolean(inline)&&button.dataset.role===id)));
   const position=week.draft.indexOf(role);
   const candidates=people.filter(p=>allowed(p,id));
   const options=candidates.map(p=>`<option value="${esc(p.id)}" ${role.people.includes(p.id)?'selected':''}>${esc(p.name)}${week.offers[id]?.includes(p.id)?' · откликнулся':''}</option>`).join('');
@@ -251,19 +226,41 @@ function editRole(id) {
     const action=week.responses[id]?.[p.id]==='pending'?'remind':'invite';
     return `<div class="item"><span>${esc(p.name)}${p.telegram?'':' · личная доставка недоступна'}</span><button type="button" data-delivery="${action}" data-id="${p.id}">${action==='remind'?'Напомнить':'Пригласить'}</button></div>`;
   }).join(''):'';
-  modal(role.name,field('Время','time',role.time,'time','step="1" required')+
-    field('Длительность, секунд','duration',Math.round(role.duration*60),'number',`min="${role.parallel?0:1}" max="86400" required`)+
-    field('Рабочее примечание','note',role.note,'text','maxlength="200"')+
-    field('Позиция в расписании','position',position+1,'number',`min="1" max="${week.draft.length}" required`)+
+  const title='Редактор этапа';
+  const content=field('Этап','name',role.name,'text','required maxlength="100"')+
+    field('Время','time',role.time,'time','step="1" required'+locked)+
+    field('Длительность, секунд','duration',Math.round(role.duration*60),'number',`min="${role.parallel?0:1}" max="86400" required${locked}`)+
+    field('Заметка','note',role.note,'text','maxlength="200"')+
+    field('Позиция в расписании','position',position+1,'number',`min="1" max="${week.draft.length}" required${locked}`)+
     `<label class="field">Ответственные<select name="people" ${role.multiple?'multiple size="4"':''}>${role.multiple?'':'<option value="">Не назначен</option>'}${options}</select></label>`+
-    select('Повтор', 'repeat', [['once','Только на эту дату'],['weekly','Каждую неделю'],['stop','Снять постоянное назначение']], Object.hasOwn(week.touched,id)?(week.touched[id].length?'weekly':'stop'):'once')+(repeating[id]?.length?'<small>Постоянное назначение применяется к новым неделям из шаблона.</small>':'')+(delivery?`<fieldset><legend>Личные уведомления</legend>${delivery}</fieldset>`:''),
-    async form=>{
-      const rows=structuredClone(week.draft);
-      rows.splice(position,1);
-      rows.splice(Number(form.get('position'))-1,0,{...role,time:form.get('time'),duration:Number(form.get('duration'))/60,note:form.get('note'),people:form.getAll('people').filter(Boolean),repeat:form.get('repeat')==='weekly',stopRepeat:form.get('repeat')==='stop'});
-      await request(apiWeek('draft'),{rows});
-    },'Сохранить',true);
-  dialog.querySelectorAll('[data-delivery]').forEach(button=>button.onclick=()=>task(async()=>{
+    select('Повтор', 'repeat', [['once','Только на эту дату'],['weekly','Каждую неделю'],['stop','Снять постоянное назначение']], Object.hasOwn(week.touched,id)?(week.touched[id].length?'weekly':'stop'):'once')+(repeating[id]?.length?'<small>Постоянное назначение применяется к новым неделям из шаблона.</small>':'')+(delivery?`<fieldset><legend>Личные уведомления</legend>${delivery}</fieldset>`:'')+
+    `<div class="actions">
+      ${published&&role.duration>0?`<button type="button" data-stage-actual>${actual?.ended?'Изменить факт':actual?.started?'Закончили':'Начали'}</button>`:''}
+      ${deviation(actual)>0?'<button type="button" data-stage-shift>Предпросмотр сдвига</button>':''}
+      ${!actual?.started?'<button type="button" data-stage-remove>Удалить этап</button>':''}
+    </div>`;
+  const save=async form=>{
+    const rows=structuredClone(week.draft);
+    rows.splice(position,1);
+    rows.splice(Number(form.get('position'))-1,0,{...role,name:form.get('name'),time:form.get('time'),duration:Number(form.get('duration'))/60,note:form.get('note'),people:form.getAll('people').filter(Boolean),repeat:form.get('repeat')==='weekly',stopRepeat:form.get('repeat')==='stop'});
+    await request(datePath,{rows});
+    message('Черновик сохранён');
+  };
+  if (inline) {
+    inline.innerHTML=`<form><h2>${title}</h2>${content}<button class="primary">Сохранить черновик</button></form>`;
+    bindEditor(inline,save);
+    inline.querySelector('form').oninput=event=>{event.currentTarget.dataset.dirty='true';};
+  } else modal(title,content,save,'Сохранить черновик',true);
+  const container=inline||dialog;
+  const stageActual=container.querySelector('[data-stage-actual]');
+  const stageShift=container.querySelector('[data-stage-shift]');
+  const stageRemove=container.querySelector('[data-stage-remove]');
+  if (stageActual) stageActual.onclick=()=>actualDialog(id,actual?.started?'ended':'started');
+  if (stageShift) stageShift.onclick=()=>shiftDialog(id);
+  if (stageRemove) stageRemove.onclick=()=>modal('Удалить этап?',
+    `<p>${esc(role.name)} будет удалён из черновика.</p>`,
+    async()=>{await request(datePath,{rows:week.draft.filter(row=>row.id!==id)});message('Этап удалён');},'Удалить этап',!inline);
+  container.querySelectorAll('[data-delivery]').forEach(button=>button.onclick=()=>task(async()=>{
     await request(apiWeek(button.dataset.delivery),{role:id,person:button.dataset.id});
     button.disabled=true;
     message('Добавлено в журнал доставки');
@@ -554,29 +551,18 @@ document.addEventListener('click',event=>{
       archiveView=action==='archive';
     } else if (button.dataset.archiveDetail || button.dataset.archiveCopy || button.dataset.archiveUpload) {
       return archiveAction(button);
-    } else if (button.hasAttribute('data-remove-draft')) {
-      button.closest('[data-draft-row]').remove();
-      return;
-    } else if (action==='item') {
-      if (await saveScheduleDraft()) await refresh();
-      return addItem();
-    }
+    } else if (action==='item') return addItem();
     else if (filter) category=filter;
-    else if (button.dataset.actual) return actualDialog(button.dataset.actual,button.dataset.mark);
-    else if (button.dataset.suggestShift) return shiftDialog(button.dataset.suggestShift);
     else if (action==='share') return shareDialog();
     else if (role) {
-      if (await saveScheduleDraft()) await refresh();
+      if (main.querySelector('#stage-editor form[data-dirty]')) return message('Сохраните изменения этапа перед переключением');
       return editRole(role);
     }
     else if (person) return editPerson(person);
     else if (id) return editEvent(id,occurrence);
-    else if (action==='shift') {
-      if (await saveScheduleDraft()) await refresh();
-      return shiftDialog();
-    }
+    else if (action==='shift') return shiftDialog();
     else if (action==='publish') {
-      if (await saveScheduleDraft()) await refresh();
+      if (main.querySelector('#stage-editor form[data-dirty]')) return message('Сохраните черновик перед публикацией');
       const newVersion=JSON.stringify(week.draft)!==JSON.stringify(week.published);
       const differences=week.draft.filter(row=>{
         const old=week.published.find(r=>r.id===row.id);

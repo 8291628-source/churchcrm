@@ -119,17 +119,24 @@ textarea{width:100%;font:inherit;padding:8px;border:1px solid var(--stroke);bord
 .archive-timeline{padding-left:22px;margin:0 0 12px}
 .archive-timeline li{padding:5px 0}
 
-#schedule-draft .field{display:grid;min-width:0;margin:0}
-#schedule-draft input,#schedule-draft select{width:100%;min-width:0}
-#schedule-draft td{vertical-align:top}
-#schedule-draft .actions{margin-top:12px}
-@media(min-width:641px){
-  #schedule-draft td:first-child{width:110px}
-  #schedule-draft td:last-child{width:132px}
-}
-@media(max-width:640px){
-  #schedule-draft tr{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;padding:12px 0}
-  #schedule-draft td{grid-column:auto;grid-row:auto}
-  #schedule-draft td:last-child{grid-column:1/-1}
-  #schedule-draft .row-actions{display:flex;flex-wrap:wrap}
+.day-workspace{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:16px;align-items:start;margin-bottom:16px}
+.day-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.day-timeline{display:grid;gap:10px;list-style:none;padding:0;margin:0}
+.day-stage{display:grid;grid-template-columns:6em minmax(0,1fr);gap:14px;width:100%;text-align:left;padding:13px 15px}
+.day-stage[aria-pressed=true]{border-color:var(--accent);background:var(--soft)}
+.day-stage time{color:var(--accent);font-variant-numeric:tabular-nums}
+.day-stage-body{display:grid;justify-items:start;gap:4px;overflow-wrap:anywhere}
+.day-person{color:var(--muted);font-size:.875rem;font-weight:500}
+.day-open{color:var(--warn)}
+.stage-editor{position:sticky;top:12px}
+.stage-editor form,.stage-sheet form{display:grid;gap:10px}
+.stage-editor .field,.stage-sheet .field{margin:0;min-width:0}
+.stage-editor input,.stage-editor select,.stage-sheet input,.stage-sheet select{width:100%;min-width:0}
+.stage-editor form>.primary{justify-self:start}
+@media(max-width:759px){
+  .day-workspace{grid-template-columns:minmax(0,1fr)}
+  .stage-editor{display:none}
+  .day-stage{grid-template-columns:5em minmax(0,1fr);gap:8px;padding:12px}
+  .stage-sheet{inset:auto 0 0;margin:0;width:100%;max-width:none;max-height:85dvh;border-radius:20px 20px 0 0;padding-bottom:max(18px,env(safe-area-inset-bottom))}
+  .stage-sheet form>.actions:last-child{position:sticky;bottom:0;background:var(--surface);padding:8px 0}
 }
