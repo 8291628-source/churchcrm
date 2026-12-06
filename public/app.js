@@ -1,3 +1,4 @@
+import {secondsOf,shiftPlan,roleStatus} from '/schedule.js';
 const mini=location.pathname==='/mini'||location.pathname==='/mini/';
 document.body.classList.toggle('mini',mini);
 if (mini) document.querySelector('.brand').href='/mini';
@@ -56,6 +57,28 @@ function weekBar(label='') {
 }
 function getPerson(id){return people.find(p=>p.id===id);}
 function allowed(p,id){return p.active&&p.roles.includes(id)&&(id!=='close'||p.closing);}
+const readiness={empty:['Без ответственного','warn'],pending:['Ждёт ответа',''],declined:['Нужна замена','warn'],confirmed:['Подтверждён','ok'],optional:['Без назначения','']};
+const displayTime=value=>value.slice(0,5);
+const durationText=row=>{
+  const seconds=Math.round(row.duration*60);
+  if (!seconds) return 'Маркер';
+  if (!(seconds%60)) return row.duration+' мин';
+  return Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+};
+function responseAt(row,id) {
+  const prior=week.published.find(role=>role.id===row.id && role.people.includes(id));
+  return prior && prior.time===row.time && prior.duration===row.duration ? week.responses[row.id]?.[id] : undefined;
+}
+function readinessOf(row) {
+  return roleStatus(row,Object.fromEntries(row.people.map(id=>[id,responseAt(row,id)])));
+}
+function deviation(actual) {
+  return actual?.ended?secondsOf(actual.ended)-secondsOf(actual.plannedTime)-Math.round(actual.plannedDuration*60):0;
+}
+function deltaText(seconds) {
+  const abs=Math.abs(seconds), duration=durationText({duration:abs/60});
+  return (seconds>0?'+':'−')+duration;
+}
 function renderAdminWeek() {
   const actions=week ? '<button data-action="shift">Сдвиг времени</button><button class="primary" data-action="publish">Опубликовать</button>'
     : '';
@@ -71,21 +94,38 @@ function renderAdminWeek() {
       ${hasPrevious?'':'<small>Копирование доступно после создания плана на предыдущее воскресенье.</small>'}</section>`;
     return;
   }
-  const assigned=week.draft.filter(r=>r.people.length).length;
-  const waiting=week.draft.filter(r=>r.people.some(id=>(!week.responses[r.id]?.[id] || week.responses[r.id][id]==='pending'))).length;
+  const groups=Object.fromEntries(Object.keys(readiness).map(key=>[key,week.draft.filter(row=>readinessOf(row)===key)]));
+  const pending=week.draft.flatMap(row=>row.people.filter(id=>!responseAt(row,id)||responseAt(row,id)==='pending')
+    .map(id=>`${esc(getPerson(id)?.name)} · ${esc(row.name)}`));
+  const issues=[...groups.declined,...groups.pending,...groups.empty];
+  const actuals=week.actual||{};
   const closing=week.draft.find(r=>r.id==='close');
   const closer=closing.people[0];
   const checks=week.checks[closer]||{};
   function row(r) {
     const candidates=(week.offers[r.id]||[]).map(getPerson).filter(p=>p&&allowed(p,r.id));
-    return `<tr><td>${r.time}</td><td><strong>${esc(r.name)}</strong><br><small>${r.duration} мин${r.fixed?' · фиксировано':''}</small></td>
-      <td>${r.people.length?r.people.map(id=>`<div>${esc(getPerson(id)?.name)} ${badge(week.responses[r.id]?.[id]||'pending')}</div>`).join(''):badge()}
+    const actual=actuals[r.id];
+    const delta=deviation(actual);
+    const canMark=r.duration>0&&week.published.some(p=>p.id===r.id);
+    return `<tr><td><small>План</small><br>${displayTime(r.time)}</td><td><strong>${esc(r.name)}</strong><br><small>${durationText(r)}${r.parallel?' · параллельно':''}${r.fixed?' · фиксировано':''}</small>
+      ${r.note?`<small class="row-note">${esc(r.note)}</small>`:''}
+      ${actual?.started?`<small class="row-note">Факт ${esc(actual.started)}${actual.ended?'–'+esc(actual.ended):''} ${delta?' · '+deltaText(delta):''}</small>`:''}</td>
+      <td>${r.people.length?r.people.map(id=>`<div>${esc(getPerson(id)?.name)} ${badge(responseAt(r,id)||'pending')}</div>`).join(''):pill(...readiness[readinessOf(r)])}
       ${candidates.length?`<small>Отклики: ${candidates.map(p=>esc(p.name)).join(', ')}</small>`:''}</td>
-      <td><button data-role="${r.id}">${r.people.length?'Изменить':'Назначить'}</button></td></tr>`;
+      <td><div class="row-actions"><button data-role="${r.id}">${r.people.length||r.required===false?'Изменить':'Назначить'}</button>
+      ${canMark?`<button data-actual="${r.id}" data-mark="${actual?.started?'ended':'started'}">${actual?.ended?'Изменить факт':actual?.started?'Закончили':'Начали'}</button>`:''}
+      ${delta>0?`<button data-suggest-shift="${r.id}">Предпросмотр сдвига</button>`:''}</div></td></tr>`;
   }
-  main.innerHTML+=`<div class="stat-row">${[['Назначено',assigned],['Ждёт ответа',waiting],['Без ответственного',week.draft.length-assigned]].map(([label,n])=>`<div class="card stat"><small>${label}</small><strong>${n}</strong></div>`).join('')}</div>
-  <div class="layout"><section class="card closing stack"><div><h2>Закрытие церкви</h2><small>${closing.time} · после уборки</small></div>
-  <div>${closer?esc(getPerson(closer)?.name)+' '+badge(week.responses.close?.[closer]||'pending'):badge()} ${week.completed?.[closer] && week.responses.close?.[closer]==='confirmed'?pill('Обход завершён','ok'):''}</div>
+  main.innerHTML+=`<section class="card stack readiness"><h2>Готовность к воскресенью</h2><small>Ориентир для сборки · суббота, 20:00–20:30 · Иркутск</small>
+  <div class="stat-row">${['confirmed','pending','empty','declined'].map(key=>`<div class="card stat"><small>${readiness[key][0]}</small><strong>${groups[key].length}</strong></div>`).join('')}</div>
+  ${issues.length?`<details ${issues.length<=5?'open':''}><summary>На что обратить внимание · ${issues.length}</summary>${issues.map(row=>`<div class="item"><span>${esc(row.name)}</span>${pill(...readiness[readinessOf(row)])}</div>`).join('')}</details>`:'<p>Все обязательные роли подтверждены.</p>'}
+  ${pending.length?`<details><summary>Участники без ответа · ${pending.length}</summary>${pending.map(text=>'<div>'+text+'</div>').join('')}</details>`:''}
+  <div class="actions"><button class="primary" data-action="share" ${week.version?'':'disabled'}>Скопировать расписание</button>
+    <small>${week.version?`Копируется опубликованная версия ${week.version}${changed?' · есть правки в черновике':''}`:'Доступно после первой публикации'}</small></div></section>
+  <div class="layout"><section class="card closing stack"><div><h2>Закрытие церкви</h2><small>${displayTime(closing.time)} · после уборки</small></div>
+  <div>${closer?esc(getPerson(closer)?.name)+' '+badge(responseAt(closing,closer)||'pending'):badge()}</div>
+  <div class="actions">${closer&&getPerson(closer)?.closing?pill('Допуск к закрытию','ok'):pill('Дежурный с допуском не выбран','warn')}
+    ${week.completed?.[closer] && responseAt(closing,closer)==='confirmed'?pill('Обход завершён','ok'):pill('Обход не завершён')}</div>
   <div><h3>Чек-лист дежурного</h3>${model.checklist.map((text,i)=>`<div>${checks[i]?'✓':'□'} ${text}</div>`).join('')}</div>
   <button class="primary" data-role="close">Назначить ответственного</button></section>
   <section class="card schedule"><h2>Назначения</h2><table><thead><tr><th>Время</th><th>Роль</th><th>Ответственный</th><th>Действие</th></tr></thead><tbody>${week.draft.map(row).join('')}</tbody></table></section></div>`;
@@ -121,14 +161,16 @@ function editRole(id) {
     const action=week.responses[id]?.[p.id]==='pending'?'remind':'invite';
     return `<div class="item"><span>${esc(p.name)}${p.telegram?'':' · личная доставка недоступна'}</span><button type="button" data-delivery="${action}" data-id="${p.id}">${action==='remind'?'Напомнить':'Пригласить'}</button></div>`;
   }).join(''):'';
-  modal(role.name,field('Время','time',role.time,'time','required')+field('Длительность, мин','duration',role.duration,'number','min="1" max="1440" required')+
+  modal(role.name,field('Время','time',role.time,'time','step="1" required')+
+    field('Длительность, секунд','duration',Math.round(role.duration*60),'number',`min="${role.parallel?0:1}" max="86400" required`)+
+    field('Рабочее примечание','note',role.note,'text','maxlength="200"')+
     field('Позиция в расписании','position',position+1,'number',`min="1" max="${week.draft.length}" required`)+
     `<label class="field">Ответственные<select name="people" ${role.multiple?'multiple size="4"':''}>${role.multiple?'':'<option value="">Не назначен</option>'}${options}</select></label>`+
     select('Повтор', 'repeat', [['once','Только на эту дату'],['weekly','Каждую неделю'],['stop','Снять постоянное назначение']], Object.hasOwn(week.touched,id)?(week.touched[id].length?'weekly':'stop'):'once')+(repeating[id]?.length?'<small>Постоянное назначение применяется к новым неделям из шаблона.</small>':'')+(delivery?`<fieldset><legend>Личные уведомления</legend>${delivery}</fieldset>`:''),
     async form=>{
       const rows=structuredClone(week.draft);
       rows.splice(position,1);
-      rows.splice(Number(form.get('position'))-1,0,{...role,time:form.get('time'),duration:Number(form.get('duration')),people:form.getAll('people').filter(Boolean),repeat:form.get('repeat')==='weekly',stopRepeat:form.get('repeat')==='stop'});
+      rows.splice(Number(form.get('position'))-1,0,{...role,time:form.get('time'),duration:Number(form.get('duration'))/60,note:form.get('note'),people:form.getAll('people').filter(Boolean),repeat:form.get('repeat')==='weekly',stopRepeat:form.get('repeat')==='stop'});
       await request(apiWeek('draft'),{rows});
     },'Сохранить',true);
   dialog.querySelectorAll('[data-delivery]').forEach(button=>button.onclick=()=>task(async()=>{
@@ -137,31 +179,50 @@ function editRole(id) {
     message('Добавлено в журнал доставки');
   }));
 }
-function shiftDialog() {
-  modal('Сдвиг времени',field('На сколько минут','minutes',5,'number','min="-120" max="120" required')+
-    `<fieldset><legend>Пункты для переноса</legend>${week.draft.filter(r=>!r.fixed).map(r=>check(r.time+' · '+r.name,'role',false,r.id)).join('')}</fieldset><div id="shift-preview" aria-live="polite"></div>`,
-    async form=>{
-      const rows=shiftRows(form);
-      if (!rows) throw new Error('Время должно оставаться в пределах суток');
-      await request(apiWeek('draft'),{rows});
-    },'Сохранить в черновик');
-  function shiftRows(form) {
-    const ids=form.getAll('role');
-    let valid=true;
-    const rows=week.draft.map(r=>{
-      if (r.fixed||!ids.includes(r.id)) return r;
-      const [h,m]=r.time.split(':').map(Number);
-      const time=h*60+m+Number(form.get('minutes'));
-      if (time<0||time>=1440) {valid=false;return r;}
-      return {...r,time:[Math.floor(time/60),time%60].map(n=>String(n).padStart(2,'0')).join(':')};
-    });
-    return valid?rows:null;
-  }
+function actualDialog(id,mark) {
+  const row=week.published.find(item=>item.id===id);
+  const actual=week.actual?.[id];
+  const time=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Irkutsk',hour:'2-digit',minute:'2-digit',second:'2-digit'}).format(new Date());
+  modal(row.name, `<p>План ${esc(row.time)} · ${durationText(row)}</p>`+
+    (actual?.ended?select('Отметка','mark',[['started','Начали'],['ended','Закончили']],mark):field('Отметка','mark',mark,'hidden'))+
+    field(mark==='started'?'Начали':'Фактическое время','time',actual?.[mark]||time,'time','step="1" required'),
+    form=>request(apiWeek('actual'),{role:id,mark:form.get('mark'),time:form.get('time')}));
+}
+function shiftDialog(after) {
+  const actual=week.actual||{};
+  const source=week.draft.find(row=>row.id===after);
+  const minutes=source?Math.min(120,Math.ceil(deviation(actual[after])/60)):5;
+  const eligible=week.draft.filter(row=>!row.fixed&&!actual[row.id]?.started && (!source||secondsOf(row.time)>secondsOf(source.time)));
+  const plan=form=>({
+    selected:form.getAll('role'),minutes:Number(form.get('minutes'))
+  });
+  modal('Сдвиг времени',field('На сколько минут','minutes',minutes,'number','min="-120" max="120" required')+
+    `<fieldset><legend>Незапущенные пункты для переноса</legend>${eligible.map(r=>check(r.time+' · '+r.name,'role',!!source,r.id)).join('')||'<small>Подходящих пунктов нет.</small>'}</fieldset>
+    <div id="shift-preview" aria-live="polite"></div><small>Фиксированные, начатые и завершённые пункты сохранят своё время. Команда увидит изменения после публикации.</small>`,
+    form=>request(apiWeek('shift'),plan(form)),'Применить к черновику');
   const form=dialog.querySelector('form');
-  form.oninput=()=>{
-    const rows=shiftRows(new FormData(form));
-    dialog.querySelector('#shift-preview').innerHTML=rows?rows.filter((r,i)=>r.time!==week.draft[i].time).map(r=>`<div>${esc(r.name)} → ${r.time}</div>`).join(''):'Время выходит за пределы суток.';
+  const preview=()=>{
+    const {selected,minutes}=plan(new FormData(form));
+    const display=dialog.querySelector('#shift-preview');
+    try {
+      const proposed=shiftPlan(week.draft,actual,selected,minutes);
+      display.innerHTML=proposed.filter((row,i)=>row.time!==week.draft[i].time).map(row=>
+        `<div>${esc(row.name)} · ${esc(week.draft.find(old=>old.id===row.id).time)} → ${esc(row.time)}</div>`).join('')||'<small>Выбранные пункты сохранят своё время.</small>';
+    } catch (error) {display.textContent=error.message;}
   };
+  form.oninput=preview;
+  preview();
+}
+async function shareDialog() {
+  const {text,version}=await request(apiWeek('share'));
+  modal('Опубликованная версия '+version,'<label class="field">Сообщение для группы<textarea readonly rows="13">'+esc(text)+'</textarea></label>',
+    async()=>{
+      const area=dialog.querySelector('textarea');
+      area.select();
+      if (navigator.clipboard) await navigator.clipboard.writeText(text);
+      else if (!document.execCommand('copy')) throw new Error('Скопируйте выделенный текст вручную');
+      message('Расписание скопировано');
+    },'Скопировать текст');
 }
 function renderMiniWeek() {
   const own=section==='mine';
@@ -180,9 +241,9 @@ function renderMiniWeek() {
     ${items.map(r=>{
       const self=r.people.some(p=>p.own);
       const open=!r.people.length||r.needsReplacement;
-      return `<article class="card stack"><div class="bar" style="margin:0"><h2>${esc(r.name)}</h2><small>${format(date)} · ${r.time} · ${r.duration} мин</small></div>
-        <div>${r.people.map(p=>esc(p.name)).join(', ')||'Открытая роль'} ${self?badge(r.ownResponse):r.needsReplacement?badge('declined'):''}</div>
-        <div class="actions">${self?(r.ownResponse==='pending'?button(r,'confirmed','Буду','class="primary"')+button(r,'declined','Не смогу'):r.ownResponse==='declined'?'<small>Отказ передан координатору</small>':button(r,'declined','Не смогу')+button(r,'late','Задерживаюсь'))+(own&&r.candidates.length?button(r,'suggest','Предложить замену'):''):
+      return `<article class="card stack"><div class="bar" style="margin:0"><h2>${esc(r.name)}</h2><small>${format(date)} · ${displayTime(r.time)} · ${durationText(r)}${r.parallel?' · параллельно':''}</small></div>
+        <div>${r.people.map(p=>esc(p.name)).join(', ')||(r.required===false&&!r.parallel?'':'Открытая роль')} ${self?badge(r.ownResponse):r.needsReplacement?badge('declined'):''}</div>
+        ${r.note?`<small>${esc(r.note)}</small>`:''}<div class="actions">${self?(r.ownResponse==='pending'?button(r,'confirmed','Буду','class="primary"')+button(r,'declined','Не смогу'):r.ownResponse==='declined'?'<small>Отказ передан координатору</small>':button(r,'declined','Не смогу')+button(r,'late','Задерживаюсь'))+(own&&r.candidates.length?button(r,'suggest','Предложить замену'):''):
           r.canOffer&&(open||r.offered)?button(r,'offer',r.offered?'Отозвать отклик':'Могу помочь',`data-active="${!r.offered}"`):''}</div>
         ${r.offered&&!self?'<small>Отклик отправлен</small>':''}
         ${own&&r.checks&&r.ownResponse==='confirmed'?`<fieldset><legend>Чек-лист закрытия</legend>${model.checklist.map((text,i)=>`<label><input type="checkbox" data-check="${i}" data-id="${r.id}" ${r.checks[i]?'checked':''} ${r.completed?'disabled':''}> ${text}</label>`).join('')}</fieldset>${r.completed?pill('Обход завершён','ok'):button(r,'complete','Завершить обход',model.checklist.every((_,i)=>r.checks[i])?'class="primary"':'disabled')}`:''}
@@ -206,10 +267,10 @@ function renderPeople() {
 }
 function editPerson(id) {
   const person=getPerson(id)||{active:true,roles:[]};
-  modal(person.name||'Новый участник',field('Имя','name',person.name,'text','required maxlength="100"')+
+  modal(person.name||'Новый участник',field('Имя','name',person.name,'text','required maxlength="100"')+field('Имя для сообщения в группу','groupName',person.groupName,'text','maxlength="32"')+
     check('Активен','active',person.active)+check('Допуск к закрытию','closing',person.closing)+
     `<fieldset><legend>Разрешённые роли</legend>${model.roles.map(r=>check(r.name,'roles',person.roles.includes(r.id),r.id)).join('')}</fieldset>`,
-    form=>request('/api/people',{id:person.id,name:form.get('name'),telegram:form.has('unlink')?'':undefined,active:form.has('active'),closing:form.has('closing'),roles:form.getAll('roles')}));
+    form=>request('/api/people',{id:person.id,name:form.get('name'),groupName:form.get('groupName'),telegram:form.has('unlink')?'':undefined,active:form.has('active'),closing:form.has('closing'),roles:form.getAll('roles')}));
 }
 let calendar, journalFilter='';
 async function renderCalendar() {
@@ -409,6 +470,9 @@ document.addEventListener('click',event=>{
       await request('/api/people/invitation',{id:button.dataset.revoke,revoke:true});
     }
     else if (filter) category=filter;
+    else if (button.dataset.actual) return actualDialog(button.dataset.actual,button.dataset.mark);
+    else if (button.dataset.suggestShift) return shiftDialog(button.dataset.suggestShift);
+    else if (action==='share') return shareDialog();
     else if (role) return editRole(role);
     else if (person) return editPerson(person);
     else if (id) return editEvent(id,occurrence);
@@ -420,7 +484,7 @@ document.addEventListener('click',event=>{
       });
       const open=week.draft.filter(r=>{
         const old=week.published.find(p=>p.id===r.id);
-        return !r.people.length||r.people.some(id=>old?.time!==r.time||old?.duration!==r.duration||week.responses[r.id]?.[id]!=='confirmed');
+        return (r.required!==false&&!r.people.length)||r.people.some(id=>old?.time!==r.time||old?.duration!==r.duration||week.responses[r.id]?.[id]!=='confirmed');
       });
       return modal('Публикация недели',
         (differences.length?`<div><h3>Изменения</h3>${differences.map(r=>{
@@ -429,7 +493,7 @@ document.addEventListener('click',event=>{
           return `<div>${r.time} · ${esc(r.name)} · ${names(old?.people||[])} → ${names(r.people)}</div>`;
         }).join('')}</div>`:'<p>План совпадает с опубликованной версией.</p>')+
         (open.length?`<div><h3>Роли без подтверждения</h3>${open.map(r=>esc(r.name)).join(', ')}</div>`:''),
-        async()=>{await request(apiWeek('publish'),{ack:true});message(differences.length?'План опубликован':'План уже опубликован');},'Опубликовать');
+        async()=>{await request(apiWeek('publish'),{ack:true});message(differences.length?'План опубликован':'План уже опубликован');},open.length?'Опубликовать с пробелами':'Опубликовать');
     } else if (action==='create'||action==='copy') await request(apiWeek('create'),{copy:action==='copy'});
     else if (operation==='suggest') {
       const row=week.published.find(r=>r.id===roleId);
@@ -486,7 +550,7 @@ async function start() {
   } catch(error) {
     if (mini) {
       main.innerHTML=header('Расписание команды','')+(error.status===401||error.status===403?
-        '<section class="card stack"><h2>Нужна личная ссылка</h2><p>Попросите координатора создать приглашение. Откройте ссылку и нажмите Start в боте.</p><a href="https://t.me/brkcrmbot">Открыть бота</a></section>':
+        '<section class="card stack"><h2>Нужна личная ссылка</h2><p>Попросите координатора создать приглашение. Откройте ссылку и нажмите Start в боте.</p><a href="'+esc(config.botUrl)+'">Открыть бота</a></section>':
         '<section class="card stack"><p role="alert">Расписание не загрузилось.</p><button id="retry-mini">Повторить</button></section>');
       const retry=main.querySelector('#retry-mini');
       if (retry) retry.onclick=()=>task(start);

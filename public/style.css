@@ -108,3 +108,10 @@ body:has(dialog[open]){overflow:hidden}
   #panel[data-kind=inbox]{inset:auto 0 0;width:100%;max-width:100%;border-radius:16px 16px 0 0}
   .mini .actions{align-items:stretch}
 }
+.readiness{margin-bottom:14px}
+.readiness .stat-row{grid-template-columns:repeat(4,minmax(0,1fr));margin:0}
+.readiness .item{padding:5px 0}
+.row-note{display:block;overflow-wrap:anywhere}
+.row-actions{display:flex;flex-wrap:wrap;gap:4px}
+textarea{width:100%;font:inherit;padding:8px;border:1px solid var(--stroke);border-radius:8px;resize:vertical;color:var(--text)}
+@media(max-width:640px){.readiness .stat-row{grid-template-columns:repeat(2,minmax(0,1fr))}.row-actions{display:grid}.row-actions button{max-width:95px;overflow-wrap:anywhere}}
