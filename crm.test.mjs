@@ -501,7 +501,7 @@ test('выпуск версии всей допущенной команде, д
   assert.equal(sent[0].chat_id,'1001');
   assert.match(sent[0].reply_markup.inline_keyboard[0][0].web_app.url,/week=2026-12-06/);
   assert.match(store.read().notifications.find(row=>row.personId===b.id).reason,/отозван/);
-  const changedRows=(await api(first,null,null,200,admin)).result.week.draft.map(row=>row.id==='sound'?{...row,time:'13:46'}:row);
+  const changedRows=(await api(first,null,null,200,admin)).result.week.draft.map(row=>row.id==='sound'?{...row,time:'13:46',people:[]}:row);
   await api(first+'/draft',{rows:changedRows},null,200,admin);
   await issue();
   assert.equal(store.read().notifications.length,3);

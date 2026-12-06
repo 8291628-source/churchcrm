@@ -369,7 +369,7 @@ function api(state, actor, method, url, input) {
         const personal=week.personalChanges[id] ||= [];
         personal.push({role:role.id,name:role.name,
           text:role.people.length?'Назначение передано: '+role.people.map(pid=>state.people.find(p=>p.id===pid)?.name||'Участник').join(', '):'Назначение отменено'});
-        notify(state,id,role.people.length?'Вас заменили':'Назначение отменено',date,role.name);
+        if (input.team!==true) notify(state,id,role.people.length?'Вас заменили':'Назначение отменено',date,role.name);
         if (role.id==='close') {delete week.checks[id]; if (week.completed) delete week.completed[id];}
       }
       if (!old||timing||old.note!==role.note||JSON.stringify(oldIds)!==JSON.stringify(role.people)) changes.push({role:role.id,text:role.name+' · '+role.time});
