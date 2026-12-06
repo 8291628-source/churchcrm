@@ -1,0 +1,306 @@
+import http from 'node:http';
+import {DatabaseSync} from 'node:sqlite';
+import {createHmac, randomBytes, randomUUID, timingSafeEqual} from 'node:crypto';
+import {mkdirSync, readFileSync} from 'node:fs';
+import {dirname} from 'node:path';
+import {addDays, checklist, eligible, initialState, isOccurrence, occurrences, roles} from './model.mjs';
+
+const demo = process.env.DEMO === '1';
+const password = process.env.ADMIN_PASSWORD;
+const token = process.env.TELEGRAM_BOT_TOKEN;
+const dbPath = process.env.DB_PATH || (demo ? 'data/demo.sqlite' : 'data/crm.sqlite');
+mkdirSync(dirname(dbPath), {recursive:true, mode:0o700});
+const db = new DatabaseSync(dbPath);
+db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000');
+if (db.prepare('PRAGMA user_version').get().user_version === 0) {
+  db.exec('BEGIN; CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL); PRAGMA user_version=1; COMMIT');
+}
+db.prepare('INSERT OR IGNORE INTO state VALUES(1,?)').run(JSON.stringify(initialState(demo)));
+const get = db.prepare('SELECT body FROM state WHERE id=1');
+const save = db.prepare('UPDATE state SET body=? WHERE id=1');
+const sessions = new Map();
+
+function fail(status, message) { throw Object.assign(new Error(message), {status}); }
+function requireValue(ok, message) { if (!ok) fail(400,message); }
+function equal(a,b) { return a.length === b.length && timingSafeEqual(a,b); }
+function validDate(date) {
+  return typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) && addDays(date,0) === date;
+}
+function validTime(time) { return typeof time === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time); }
+function telegramIdentity(raw) {
+  if (!token || typeof raw !== 'string') fail(401,'Откройте расписание из Telegram');
+  const params = new URLSearchParams(raw);
+  if (new Set(params.keys()).size !== [...params.keys()].length) fail(401,'Некорректные данные Telegram');
+  const hash = params.get('hash') || '';
+  params.delete('hash');
+  const text = [...params.entries()].sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0).map(([k,v])=>k+'='+v).join('\n');
+  const key = createHmac('sha256','WebAppData').update(token).digest();
+  const expected = createHmac('sha256',key).update(text).digest();
+  const age = Math.floor(Date.now()/1000)-Number(params.get('auth_date'));
+  if (!/^[a-f0-9]{64}$/.test(hash) || !equal(expected,Buffer.from(hash,'hex')) || !Number.isInteger(age) || age < -30 || age > 3600) fail(401,'Сессия Telegram недействительна или устарела');
+  let user;
+  try { user = JSON.parse(params.get('user')); } catch { fail(401,'Нет пользователя Telegram'); }
+  if (!Number.isSafeInteger(user?.id) || user.id <= 0) fail(401,'Нет пользователя Telegram');
+  return String(user.id);
+}
+function identity(req,state) {
+  const sessionId = req.headers.cookie?.match(/(?:^|; )crm_session=([a-f0-9]+)/)?.[1];
+  if (req.headers['x-telegram-init']) {
+    const id = telegramIdentity(req.headers['x-telegram-init']);
+    return {person:state.people.find(p=>p.active && p.telegram===id)};
+  }
+  if (demo && req.headers['x-demo-person']) return {person:state.people.find(p=>p.active && p.id===req.headers['x-demo-person'])};
+  if (req.headers['x-participant'] === '1') fail(401,'Откройте расписание из Telegram');
+  if (demo || (sessions.get(sessionId) || 0) > Date.now()) return {admin:true};
+  fail(401,'Войдите как администратор');
+}
+function newWeek(source, state) {
+  return {draft:source.map(r=>({...r,people:r.people.filter(id=>eligible(state.people.find(p=>p.id===id),r.id))})),
+    published:[],version:0,touched:{},responses:{},offers:{},checks:{},changes:[]};
+}
+function eventFields(input) {
+  const title = String(input.title || '').trim().slice(0,120);
+  requireValue(title && validDate(input.date) && ['youth','church'].includes(input.category),'Проверьте название, дату и категорию');
+  requireValue(['time','all','tbd'].includes(input.mode),'Выберите режим времени');
+  if (input.mode === 'time') requireValue(validTime(input.start) && validTime(input.end) && input.end > input.start,'Проверьте время начала и окончания');
+  return {title,date:input.date,category:input.category,visible:input.visible!==false,mode:input.mode,start:input.mode==='time'?input.start:'',end:input.mode==='time'?input.end:''};
+}
+function notify(state,personId,type,date,role) {
+  const person=state.people.find(p=>p.id===personId);
+  state.notifications.push({id:randomUUID(),personId,type,date,role,telegram:person?.telegram||'',at:new Date().toISOString(),
+    status: !person?.telegram && type !== 'Координатору' ? 'Личная доставка недоступна' : demo ? 'Тестовый журнал' : 'Ожидает отправки'});
+}
+function readWeek(state, date, actor) {
+  const week = state.weeks[date];
+  if (actor.admin) return {week:week || null,template:roles,repeating:state.repeating,people:state.people};
+  return {week:week ? {
+    version:week.version, changes:week.changes.filter(change=>change.role!=='close'||eligible(actor.person,'close')),
+    published:week.published.filter(r=>r.id!=='close'||eligible(actor.person,'close')).map(r=>({
+      ...r, people:r.people.map(id=>({name:state.people.find(p=>p.id===id)?.name || 'Участник',own:id===actor.person?.id})),
+      candidates:r.people.includes(actor.person?.id)&&eligible(actor.person,r.id)
+        ?state.people.filter(p=>p.id!==actor.person.id&&!r.people.includes(p.id)&&eligible(p,r.id)).map(({id,name})=>({id,name}))
+        :[],
+      needsReplacement:r.people.some(id=>week.responses[r.id]?.[id]==='declined'),
+      ownResponse:week.responses[r.id]?.[actor.person?.id], offered:week.offers[r.id]?.includes(actor.person?.id),
+      canOffer:eligible(actor.person,r.id), checks:r.id==='close'&&r.people.includes(actor.person?.id)?week.checks[actor.person.id] || {}:null
+    }))
+  }:null};
+}
+function api(state, actor, method, url, input) {
+  const path = url.pathname;
+  if (path === '/api/bootstrap' && method === 'GET') return {
+    demo,admin:!!actor.admin,person:actor.person?.name || null,checklist,roles:roles.map(({id,name})=>({id,name})),
+    demoPeople:demo?state.people.filter(p=>p.active).map(({id,name})=>({id,name})):[],
+    ...(actor.admin?{people:state.people,notifications:state.notifications.slice(-100).reverse().map(({telegram,...entry})=>entry)}:{}),
+  };
+  if (path === '/api/calendar' && method === 'GET') {
+    const from=url.searchParams.get('from'), to=url.searchParams.get('to');
+    requireValue(validDate(from)&&validDate(to)&&to>=from&&to<=addDays(from,92),'Выберите период до 93 дней');
+    const events=occurrences(state.calendar,from,to);
+    if (actor.admin) return {events,series:state.calendar};
+    return {events:events.filter(e=>e.visible!==false).map(({exceptions,...event})=>event)};
+  }
+  if (method === 'POST' && ['/api/people','/api/calendar'].includes(path) && !actor.admin) fail(403,'Только администратор');
+  if (path === '/api/people' && method === 'POST') {
+    const name=String(input.name||'').trim().slice(0,100), telegram=String(input.telegram||'').trim();
+    requireValue(name && (!telegram || /^\d{1,16}$/.test(telegram)), 'Укажите имя и числовой Telegram ID');
+    const existing=state.people.find(p=>p.id===input.id);
+    requireValue(!telegram || !state.people.some(p=>p!==existing&&p.telegram===telegram),'Telegram ID уже привязан');
+    const person={id:existing?.id || randomUUID(),name,telegram,active:input.active===true,closing:input.closing===true,
+      roles:roles.filter(r=>input.roles?.includes(r.id)).map(r=>r.id)};
+    if (existing) Object.assign(existing,person); else state.people.push(person);
+    return person;
+  }
+  if (path === '/api/calendar' && method === 'POST') {
+    const existing=state.calendar.find(e=>e.id===input.id);
+    if (input.originalDate) {
+      requireValue(existing && validDate(input.originalDate) && isOccurrence(existing,input.originalDate), 'Событие отсутствует');
+      existing.exceptions[input.originalDate]=input.cancelled?{cancelled:true,reason:String(input.reason||'').slice(0,200)}:eventFields(input);
+      return existing;
+    }
+    const fields=eventFields(input);
+    requireValue(!input.until || (validDate(input.until)&&input.until>=fields.date),'Проверьте дату окончания серии');
+    const event={...fields,id:existing?.id||randomUUID(),weekly:input.weekly===true,until:input.until||'',exceptions:existing?.exceptions||{}};
+    if (existing) Object.assign(existing,event); else state.calendar.push(event);
+    return event;
+  }
+  const route=path.match(/^\/api\/weeks\/(\d{4}-\d{2}-\d{2})(?:\/(create|draft|publish|offer|respond|check|late|remind|invite|suggest))?$/);
+  if (!route) fail(404,'Маршрут не найден');
+  const [,date,action]=route;
+  requireValue(validDate(date) && new Date(date).getUTCDay()===0,'Выберите воскресенье');
+  if (!action && method==='GET') return readWeek(state,date,actor);
+  if (method!=='POST') fail(405,'Метод недоступен');
+  if (['create','draft','publish','remind','invite'].includes(action) && !actor.admin) fail(403,'Только администратор');
+  if (action==='create') {
+    if (!state.weeks[date]) {
+      const previous=state.weeks[addDays(date,-7)];
+      if (input.copy && !previous) fail(400,'Предыдущая неделя отсутствует');
+      const source=input.copy ? previous.draft : roles.map(r=>({...r,people:state.repeating[r.id]||[]}));
+      state.weeks[date]=newWeek(source,state);
+    }
+    return readWeek(state,date,actor);
+  }
+  const week=state.weeks[date];
+  if (!week) fail(404,'План отсутствует');
+  if (action==='draft') {
+    requireValue(Array.isArray(input.rows)&&input.rows.length===roles.length&&new Set(input.rows.map(r=>r.id)).size===roles.length,'Некорректный список ролей');
+    week.draft=input.rows.map(row=>{
+      const original=roles.find(r=>r.id===row.id);
+      requireValue(original&&validTime(row.time)&&Number.isInteger(row.duration)&&row.duration>0&&row.duration<=1440,'Проверьте время и длительность');
+      requireValue(Array.isArray(row.people)&&new Set(row.people).size===row.people.length&&(original.multiple||row.people.length<=1),'Проверьте состав назначения');
+      requireValue(row.people.every(id=>eligible(state.people.find(p=>p.id===id),row.id)),'У участника нет допуска к роли');
+      if (row.stopRepeat === true) week.touched[row.id]=[];
+      else if (typeof row.repeat === 'boolean') {
+        if (row.repeat) week.touched[row.id]=row.people;
+        else delete week.touched[row.id];
+      }
+      return {...original,time:row.time,duration:row.duration,people:row.people};
+    });
+    return readWeek(state,date,actor);
+  }
+  if (action==='publish') {
+    if (JSON.stringify(week.published)===JSON.stringify(week.draft)) {
+      Object.assign(state.repeating,week.touched);
+      week.touched={};
+      return readWeek(state,date,actor);
+    }
+    requireValue(week.draft.every(r=>r.people.every(id=>eligible(state.people.find(p=>p.id===id),r.id))),'Проверьте допуски назначенных участников');
+    const waiting=week.draft.some(r=>{
+      const old=week.published.find(p=>p.id===r.id);
+      return !r.people.length || r.people.some(id=>old?.time!==r.time || old?.duration!==r.duration || week.responses[r.id]?.[id]!=='confirmed');
+    });
+    if (waiting && input.ack!==true) fail(409,'Есть роли без подтверждения. Подтвердите публикацию.');
+    const changes=[];
+    for (const role of week.draft) {
+      const old=week.published.find(r=>r.id===role.id);
+      const oldIds=old?.people||[];
+      const timing=!!old&&(old.time!==role.time||old.duration!==role.duration);
+      const responses=Object.create(null);
+      for (const id of role.people) {
+        const added=!oldIds.includes(id);
+        const changed=added||timing;
+        responses[id]=changed?'pending':week.responses[role.id]?.[id]||'pending';
+        if (changed) notify(state,id,added?'Назначение':'Изменилось время',date,role.name);
+        if (role.id==='close' && changed) delete week.checks[id];
+      }
+      for (const id of oldIds.filter(id=>!role.people.includes(id))) {
+        notify(state,id,role.people.length?'Вас заменили':'Назначение отменено',date,role.name);
+        if (role.id==='close') delete week.checks[id];
+      }
+      if (!old||timing||JSON.stringify(oldIds)!==JSON.stringify(role.people)) changes.push({role:role.id,text:role.name+' · '+role.time});
+      week.responses[role.id]=responses;
+    }
+    Object.assign(state.repeating,week.touched);
+    week.touched={};
+    week.published=structuredClone(week.draft);
+    week.version++;
+    week.changes=changes;
+    state.history.push({date,version:week.version,changes,at:new Date().toISOString()});
+    return readWeek(state,date,actor);
+  }
+  const role=week.published.find(r=>r.id===input.role);
+  if (!role) fail(404,'Опубликованная роль отсутствует');
+  if (actor.admin && ['remind','invite'].includes(action)) {
+    const person=state.people.find(p=>p.id===input.person);
+    requireValue(eligible(person,role.id),'Нет допуска к роли');
+    requireValue(action==='remind' ? week.responses[role.id]?.[person.id]==='pending' : (!role.people.length || role.people.some(id=>week.responses[role.id]?.[id]==='declined')) && !role.people.includes(person.id),
+      'Действие недоступно для этого назначения');
+    const type=action==='remind'?'Напоминание':'Приглашение откликнуться';
+    if (!state.notifications.some(n=>n.personId===person.id&&n.type===type&&n.date===date&&n.role===role.name&&Date.now()-Date.parse(n.at)<60000)) notify(state,person.id,type,date,role.name);
+    return {ok:true};
+  }
+  const person=actor.person;
+  if (!eligible(person,role.id)) fail(403,'Нет допуска к роли');
+  if (action==='offer') {
+    const previous=week.offers[role.id]||[];
+    requireValue(!input.active || ((!role.people.length||role.people.some(id=>week.responses[role.id]?.[id]==='declined'))&&!role.people.includes(person.id)),'Роль уже назначена');
+    week.offers[role.id]=[...previous.filter(id=>id!==person.id),...(input.active===true?[person.id]:[])];
+    return {ok:true};
+  }
+  if (!role.people.includes(person.id)) fail(403,'Можно ответить только за своё назначение');
+  if (action==='respond') {
+    requireValue(['confirmed','declined'].includes(input.response),'Выберите ответ');
+    if (week.responses[role.id][person.id]!==input.response && input.response==='declined') notify(state,person.id,'Координатору',date,role.name+' · нужна замена');
+    week.responses[role.id][person.id]=input.response;
+  } else if (action==='check') {
+    requireValue(role.id==='close'&&week.responses.close[person.id]==='confirmed'&&Number.isInteger(input.index)&&input.index>=0&&input.index<checklist.length,'Чек-лист недоступен');
+    week.checks[person.id] ||= {};
+    if (input.done===true) week.checks[person.id][input.index] ||= new Date().toISOString();
+    else delete week.checks[person.id][input.index];
+  } else if (action==='late' || action==='suggest') {
+    const candidate=state.people.find(p=>p.id===input.person);
+    if (action==='suggest') requireValue(candidate?.id!==person.id&&!role.people.includes(candidate?.id)&&eligible(candidate,role.id),'Нет допуска к роли');
+    const message=role.name+(action==='late'?' · задерживается':' · предложена замена: '+candidate.name);
+    if (!state.notifications.some(n=>n.personId===person.id&&n.date===date&&n.role===message)) notify(state,person.id,'Координатору',date,message);
+  } else fail(403,'Действие недоступно');
+  return {ok:true};
+}
+
+async function body(req) {
+  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type']||'')) fail(415,'Ожидается JSON');
+  let raw='';
+  for await (const chunk of req) {
+    raw+=chunk;
+    if (raw.length>100000) fail(413,'Запрос слишком большой');
+  }
+  try {
+    const value=JSON.parse(raw);
+    if (value && typeof value==='object' && !Array.isArray(value)) return value;
+  } catch {}
+  fail(400,'Некорректный JSON');
+}
+const staticFiles={'/':'index.html','/mini':'index.html','/app.js':'app.js','/style.css':'style.css'};
+const mime={html:'text/html',js:'text/javascript',css:'text/css'};
+const attempts=new Map();
+const server=http.createServer(async(req,res)=>{
+  res.setHeader('X-Content-Type-Options','nosniff');
+  res.setHeader('Referrer-Policy','no-referrer');
+  try {
+    const url=new URL(req.url,'http://localhost');
+    if (Object.hasOwn(staticFiles,url.pathname) && req.method==='GET') {
+      const file=staticFiles[url.pathname];
+      res.setHeader('Content-Type',mime[file.split('.').at(-1)]+'; charset=utf-8');
+      return res.end(readFileSync(new URL('./public/'+file,import.meta.url)));
+    }
+    res.setHeader('Content-Type','application/json; charset=utf-8');
+    res.setHeader('Cache-Control','no-store');
+    if (url.pathname==='/api/config' && req.method==='GET') return res.end(JSON.stringify({demo}));
+    const input=req.method==='POST'?await body(req):{};
+    if (url.pathname==='/api/login' && req.method==='POST') {
+      const key=req.socket.remoteAddress, now=Date.now();
+      const last=attempts.get(key);
+      if (last && last.until>now && last.count>=10) fail(429,'Попробуйте войти через минуту');
+      if (!password || typeof input.password!=='string' || !equal(Buffer.from(input.password),Buffer.from(password))) {
+        attempts.set(key,last?.until>now?{...last,count:last.count+1}:{until:now+60000,count:1});
+        fail(401,'Неверный пароль');
+      }
+      attempts.delete(key);
+      for (const [id,expiry] of sessions) if (expiry<=now) sessions.delete(id);
+      const id=randomBytes(32).toString('hex');
+      sessions.set(id,now+8*3600000);
+      res.setHeader('Set-Cookie','crm_session='+id+'; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800'+(process.env.SECURE_COOKIES==='1'?'; Secure':''));
+      return res.end('{"ok":true}');
+    }
+    if (!['GET','POST'].includes(req.method)) fail(405,'Метод недоступен');
+    const write=req.method==='POST';
+    if (write) db.exec('BEGIN IMMEDIATE');
+    let result;
+    try {
+      const state=JSON.parse(get.get().body);
+      result=api(state,identity(req,state),req.method,url,input);
+      if (write) {
+        save.run(JSON.stringify(state));
+        db.exec('COMMIT');
+      }
+    } catch (error) {
+      if (write) db.exec('ROLLBACK');
+      throw error;
+    }
+    res.end(JSON.stringify(result));
+  } catch (error) {
+    res.statusCode=error.status||500;
+    if (!error.status) console.error(error);
+    res.end(JSON.stringify({error:error.status?error.message:'Ошибка сервера'}));
+  }
+});
+server.listen(Number(process.env.PORT||3000),process.env.HOST||'127.0.0.1',()=>console.log('CRM слушает порт '+server.address().port));
