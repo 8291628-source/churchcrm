@@ -63,3 +63,48 @@ fieldset{border:1px solid var(--stroke);border-radius:10px;display:grid;gap:6px;
 .mini main{max-width:760px}
 @media(max-width:950px){.shell{grid-template-columns:154px minmax(0,1fr)}main{padding:20px}.layout{grid-template-columns:1fr}.closing,.schedule{grid-column:auto;grid-row:auto}}
 @media(max-width:640px){.top{padding:10px 12px}.brand{font-size:14px}.logo{width:36px;height:36px}.shell{display:block}aside{padding:6px 10px;border-right:0;border-bottom:1px solid var(--stroke)}nav{display:flex;flex-wrap:wrap;gap:3px}nav button{font-size:13px;padding:5px 7px}main{padding:13px 10px 30px}.card{padding:11px}.stat-row{gap:5px}.stat small{font-size:11px;display:block}.stat strong{font-size:21px}table,tbody,tr,td{display:block}thead{display:none}tr{display:grid;grid-template-columns:54px minmax(0,1fr) auto;gap:3px;border-bottom:1px solid var(--stroke);padding:6px 0;align-items:center}td{padding:2px;border:0}td:nth-child(3){grid-column:2;grid-row:2}td:nth-child(4){grid-column:3;grid-row:1 / span 2}#account{font-size:12px}}
+.setup{max-width:640px}
+.date-picker{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px}
+.date-picker input{padding:5px 8px}
+.search-bar,.month-grid,.telegram-summary{margin-bottom:14px}
+.search-bar{max-width:360px}
+.month-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px}
+.month-grid>strong{padding:3px 6px;color:var(--muted)}
+.month-day{min-height:77px;background:#f8f8fc;border:1px solid var(--stroke);border-radius:8px;padding:5px;overflow-wrap:anywhere;display:flex;flex-direction:column;gap:4px;align-items:stretch}
+.month-day.empty{background:transparent;border-color:transparent}
+.month-day.today{border-color:var(--accent)}
+.calendar-label{padding:3px 5px;background:var(--soft);border-radius:5px;font-size:12px}
+.calendar-label small{display:block}
+.calendar-label.warn{background:var(--warning)}
+.telegram-summary dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:12px 0 0}
+.telegram-summary dd{margin:0;font-weight:700}
+.telegram-summary dt{font-size:13px;color:var(--muted)}
+.item[hidden]{display:none}
+@media(max-width:640px){.month-grid{display:none}.calendar-list{margin-top:0}.schedule td{overflow-wrap:anywhere}.tag{white-space:normal}}
+[hidden]{display:none!important}
+:root{--tg-top:env(safe-area-inset-top,0px);--tg-bottom:env(safe-area-inset-bottom,0px)}
+.top{justify-content:flex-start;background:#fff}
+.brand svg{height:36px;width:auto;display:block}
+#account{margin-left:auto;display:flex;align-items:center;gap:6px}
+.icon-button{position:relative;display:grid;place-items:center;min-width:44px;min-height:44px;padding:4px;font-size:23px;background:#fff}
+.counter{position:absolute;right:1px;top:0;background:var(--accent);color:white;border-radius:20px;font-size:11px;font-weight:700;padding:0 4px;min-width:15px}
+.shell,.mini .shell{display:block;min-height:0}
+#panel[data-kind=menu],.assignment-panel{position:fixed;inset:0 auto 0 0;margin:0;height:100dvh;max-height:100dvh;border-radius:0;width:min(90vw,340px)}
+#panel[data-kind=menu] nav{margin-bottom:20px}
+.assignment-panel{inset:0 0 0 auto;width:min(94vw,480px)}
+#panel[data-kind=inbox],#panel[data-kind=profile]{position:fixed;inset:69px 15px auto auto;margin:0;width:min(95vw,460px)}
+#panel[data-kind=profile]{width:min(95vw,240px)}
+#panel button{min-height:44px}
+#inbox-content .actions{margin-top:12px}
+body:has(dialog[open]){overflow:hidden}
+.personal-changes{margin-bottom:12px}
+.mini .top{padding-top:calc(10px + var(--tg-top))}
+.mini main{padding-bottom:calc(82px + var(--tg-bottom))}
+.mini #nav{position:fixed;inset:auto 0 0;z-index:2;background:#fff;border-top:1px solid var(--stroke);padding:5px 8px calc(5px + var(--tg-bottom));justify-content:center;gap:4px}
+.mini #nav button,.mini main button{min-height:44px}
+@media(max-width:640px){
+  main button,.schedule td button{min-height:44px}
+  .assignment-panel{width:100%;max-width:100%}
+  #panel[data-kind=inbox]{inset:auto 0 0;width:100%;max-width:100%;border-radius:16px 16px 0 0}
+  .mini .actions{align-items:stretch}
+}

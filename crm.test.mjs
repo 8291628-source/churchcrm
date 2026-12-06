@@ -137,3 +137,188 @@ test('скрытые события доступны только админис
   assert.ok((await api(path)).result.events.some(e=>e.title==='Скрытое событие'));
   assert.ok(!(await api(path,null,'demo-1')).result.events.some(e=>e.title==='Скрытое событие'));
 });
+
+test('чистая рабочая БД, однократное создание и сохранение заполненной БД',async t=>{
+  const DB_PATH=await temp(t);
+  const env={DEMO:'0',DB_PATH,ADMIN_PASSWORD:'fake-admin'};
+  let instance=await server(t,env);
+  let {cookie}=await instance.api('/api/login',{password:env.ADMIN_PASSWORD});
+  let headers={cookie};
+  const get=()=>instance.api(first,null,null,200,headers).then(x=>x.result);
+  assert.deepEqual((await get()).people,[]);
+  assert.equal((await get()).firstWeek,true);
+  await instance.api(first+'/create',{copy:true},null,400,headers);
+  const creates=await Promise.all([1,2].map(()=>instance.api(first+'/create',{},null,200,headers)));
+  assert.deepEqual(creates[0].result,creates[1].result);
+  assert.equal((await get()).week.version,0);
+  assert.deepEqual((await get()).week.draft.flatMap(r=>r.people),[]);
+  await instance.api('/api/people',{name:'Первый участник'},null,200,headers);
+  await instance.close();
+  instance=await server(t,env);
+  ({cookie}=await instance.api('/api/login',{password:env.ADMIN_PASSWORD}));
+  headers={cookie};
+  assert.equal((await get()).people[0].name,'Первый участник');
+  assert.equal((await get()).firstWeek,false);
+  assert.equal((await instance.api(next,null,null,200,headers)).result.hasPrevious,true);
+  const copied=(await instance.api(next+'/create',{copy:true},null,200,headers)).result.week;
+  for (const key of ['responses','offers','checks']) assert.deepEqual(copied[key],{});
+});
+
+test('привязка через /start, отзыв, истечение, offset и вход в Mini App',async t=>{
+  const {botStore,poll,verifyBot}=await import('./deliver.mjs');
+  const DB_PATH=await temp(t), token='123:fake_test_key', password='fake-admin';
+  const {api}=await server(t,{DEMO:'0',DB_PATH,ADMIN_PASSWORD:password,TELEGRAM_BOT_TOKEN:token});
+  const {cookie}=await api('/api/login',{password});
+  const create=name=>api('/api/people',{name},null,200,{cookie}).then(x=>x.result.id);
+  const invite=id=>api('/api/people/invitation',{id},null,200,{cookie}).then(x=>new URL(x.result.url).searchParams.get('start'));
+  const person=await create('Первый'), other=await create('Второй');
+  const revoked=await invite(person);
+  await api('/api/people/invitation',{id:person,revoke:true},null,200,{cookie});
+  const code=await invite(person), expired=await invite(other);
+  const update=(update_id,id,key)=>({update_id,message:{from:{id},chat:{id,type:'private'},text:'/start '+key}});
+  const signed=id=>{
+    const params=new URLSearchParams({auth_date:String(Math.floor(Date.now()/1000)),user:JSON.stringify({id})});
+    const key=createHmac('sha256','WebAppData').update(token).digest();
+    params.set('hash',createHmac('sha256',key).update([...params].map(([k,v])=>k+'='+v).join('\n')).digest('hex'));
+    return {'x-telegram-init':params.toString()};
+  };
+  await api('/api/bootstrap',null,null,403,signed(1234));
+  let store=botStore(DB_PATH);
+  await verifyBot(store,async(method,payload)=>{
+    assert.equal(method,'getMe');
+    assert.deepEqual(payload,{});
+    return {status:200,data:{ok:true,result:{username:'brkcrmbot'}}};
+  });
+  assert.ok(store.read().bot.lastSuccess);
+  assert.ok(!JSON.stringify(store.read()).includes(code));
+  store.transaction(s=>{s.invitations[other].expires=0;});
+  let updates=[update(1,1111,revoked),update(2,2000,expired),update(3,1234,code),update(4,1235,code)];
+  await poll(store,async(method,payload)=>{
+    assert.equal(method,'getUpdates');
+    assert.equal(payload.offset,0);
+    return {status:200,data:{ok:true,result:updates}};
+  },0);
+  store.close();
+  store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  await poll(store,async(_,payload)=>{
+    assert.equal(payload.offset,5);
+    return {status:200,data:{ok:true,result:updates}};
+  },0);
+  assert.equal((await api('/api/bootstrap',null,null,200,signed(1234))).result.person,'Первый');
+  for (const id of [1111,2000,1235]) await api('/api/bootstrap',null,null,403,signed(id));
+  await api('/api/calendar',{title:'Нет доступа'},null,403,signed(1234));
+  await api('/api/people/invitation',{id:other},null,403,signed(1234));
+  await assert.rejects(poll(store,async()=>({status:409,data:{}})),/Конфликт Telegram/);
+});
+
+test('доставка на имитации Telegram, 429, 403 и неоднозначный таймаут',async t=>{
+  const {botStore,deliver}=await import('./deliver.mjs');
+  const DB_PATH=await temp(t);
+  await server(t,{DEMO:'0',DB_PATH});
+  const store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  store.transaction(s=>{
+    s.people.push({id:'person',telegram:'1234',active:true});
+    s.notifications.push(...['a','b','c'].map(id=>({id,personId:'person',telegram:'1234',status:'Ожидает отправки',date:'2026-12-06',role:'Звук',type:'Назначение'})));
+  });
+  const targets={targets:['1234']};
+  const denied=async()=>({status:403,data:{}});
+  await deliver(store,async()=>({status:429,data:{parameters:{retry_after:10}}}),targets);
+  const snapshot=store.read();
+  assert.ok(snapshot.bot.retryAfter>Date.now());
+  assert.equal(await deliver(store,denied,targets),false);
+  store.transaction((s,b)=>{b.retryAfter=0;s.notifications[0].retryAfter=0;});
+  await deliver(store,async(method,body)=>{
+    assert.equal(method,'sendMessage');
+    assert.equal(body.chat_id,'1234');
+    return {status:200,data:{ok:true}};
+  },targets);
+  await deliver(store,denied,targets);
+  await deliver(store,async()=>{throw new Error('test timeout');},targets);
+  assert.deepEqual(store.read().notifications.map(n=>n.status),['Принято Telegram','Личная доставка недоступна','Доставка не подтверждена']);
+  assert.equal(await deliver(store,denied,targets),false);
+});
+
+test('TLS транспорта подключается к loopback и отклоняет неподтверждённый ответ',async t=>{
+  const {createServer}=await import('node:net');
+  const {telegramTransport}=await import('./telegram-transport.mjs');
+  let connected=false;
+  const proxy=createServer(socket=>{connected=true;socket.end('invalid TLS');});
+  proxy.listen(0,'127.0.0.1');
+  await once(proxy,'listening');
+  t.after(()=>proxy.close());
+  await assert.rejects(telegramTransport('123:fake',proxy.address().port)('getMe',{}),/форвард/);
+  assert.equal(connected,true);
+});
+
+test('колокольчик, прочтение без изменения доставки и выход',async t=>{
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH});
+  const get=()=>api('/api/bootstrap').then(x=>x.result);
+  await api(first+'/publish',{ack:true});
+  const before=await get();
+  assert.ok(before.inbox.unread>=2);
+  await api('/api/inbox/read',{ids:[]},'demo-1',403);
+  const id=before.inbox.items[0].id;
+  await api('/api/inbox/read',{ids:[id]});
+  await api('/api/inbox/read',{ids:[id]});
+  assert.equal((await get()).inbox.unread,before.inbox.unread-1);
+  await api(first+'/late',{role:'sound'},'demo-1');
+  await api('/api/inbox/read',{ids:[],through:before.inbox.through});
+  const after=await get();
+  assert.equal(after.inbox.unread,1);
+  assert.deepEqual(after.notifications.slice(1),before.notifications);
+  await api('/api/inbox/read',{ids:[],through:after.inbox.through});
+  assert.equal((await get()).inbox.unread,0);
+  const logout=await api('/api/logout',{});
+  await api('/api/bootstrap',null,null,401,{cookie:logout.cookie});
+});
+
+test('сервер завершает обход один раз только для текущего дежурного',async t=>{
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH});
+  const week=(await api(first)).result.week;
+  const rows=week.draft.map(r=>r.id==='close'?{...r,people:['demo-5']}:r);
+  await api(first+'/draft',{rows});
+  await api(first+'/publish',{ack:true});
+  await api(first+'/respond',{role:'close',response:'confirmed'},'demo-5');
+  const complete=person=>api(first+'/complete',{role:'close'},person);
+  await api(first+'/complete',{role:'close'},'demo-5',400);
+  await api(first+'/complete',{role:'close'},'demo-1',403);
+  for (let index=0;index<5;index++) await api(first+'/check',{role:'close',index,done:true},'demo-5');
+  const done=await complete('demo-5');
+  assert.equal(done.result.completed.personId,'demo-5');
+  assert.deepEqual((await complete('demo-5')).result,done.result);
+  await api(first+'/draft',{rows:rows.map(r=>r.id==='close'?{...r,people:[]}:r)});
+  await api(first+'/publish',{ack:true});
+  await api(first+'/complete',{role:'close'},'demo-5',403);
+  assert.match((await api(first,null,'demo-5')).result.week.personalChanges[0].text,/отменено/);
+});
+
+test('бот подтверждает привязку и отправляет кнопку открытия один раз на update_id',async t=>{
+  const {botStore,poll,deliver}=await import('./deliver.mjs');
+  const DB_PATH=await temp(t);
+  const {api}=await server(t,{DEMO:'1',DB_PATH});
+  const invite=await api('/api/people/invitation',{id:'demo-1'});
+  const code=new URL(invite.result.url).searchParams.get('start');
+  const store=botStore(DB_PATH);
+  t.after(()=>store.close());
+  const message=(id,text)=>({from:{id},chat:{id,type:'private'},text});
+  const call=async()=>({status:200,data:{ok:true,result:[{update_id:3,message:message(12345,'/start '+code)},{update_id:4,message:message(12346,'/start')}]}});
+  await poll(store,call,0);
+  await poll(store,call,0);
+  const sent=[];
+  const send=async(method,payload)=>{
+    assert.equal(method,'sendMessage');
+    sent.push(payload);
+    return {status:200,data:{ok:true}};
+  };
+  await deliver(store,send,{targets:[]});
+  await deliver(store,send,{targets:[]});
+  assert.equal(await deliver(store,send,{targets:[]}),false);
+  assert.equal(sent.length,2);
+  assert.match(sent[0].text,/Аккаунт привязан/);
+  assert.match(sent[1].text,/Попросите координатора/);
+  assert.equal(sent[0].reply_markup.inline_keyboard[0][0].web_app.url,'https://crm.shinebonus.ru/mini');
+});
